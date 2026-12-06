@@ -7,6 +7,7 @@ tasks/stats/                 managers: totals + per-user breakdown
 task-notifications/          current user's inbox (also generates due reminders)
 task-notifications/{id}/read/, task-notifications/read-all/
 """
+from django.db import transaction
 from django.db.models import Avg, Count, Q
 from django.utils import timezone
 from rest_framework import viewsets
@@ -14,7 +15,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
-from .models import Job, Task, TaskNotification
+from .models import Job, Task, TaskNotification, Utilisateur
 from .task_reminders import DEADLINE_KINDS, clear_task_reminders, notify_assigned, sync_task_reminders
 from .task_serializers import TaskNotificationSerializer, TaskProgressSerializer, TaskSerializer
 
@@ -75,8 +76,41 @@ class TaskViewSet(viewsets.ModelViewSet):
         return qs
 
     def create(self, request, *args, **kwargs):
+        """Single assignee (`assigned_to`) as before, or several at once:
+        `assigned_to_ids` (users) and/or `role_ids` (الأدوار: users whose main or extra role
+        matches, active accounts only). One task is created per person, so each keeps
+        their own status, progress and reminders."""
         self._require_manager()
-        return super().create(request, *args, **kwargs)
+        data = request.data
+        user_ids = data.get('assigned_to_ids') or []
+        role_ids = data.get('role_ids') or []
+        if not user_ids and not role_ids:
+            return super().create(request, *args, **kwargs)
+
+        try:
+            wanted = {int(u) for u in user_ids}
+            role_ids = [int(r) for r in role_ids]
+        except (TypeError, ValueError):
+            return Response({'assigned_to': ['قائمة المستخدمين أو الأدوار غير صالحة']}, status=400)
+        if role_ids:
+            wanted |= set(
+                Utilisateur.objects
+                .filter(Q(role_id__in=role_ids) | Q(extra_roles__id__in=role_ids), is_active=True)
+                .values_list('id', flat=True)
+            )
+        if not wanted:
+            return Response({'assigned_to': ['لا يوجد مستخدمون نشطون في الأدوار المختارة']}, status=400)
+
+        base = {k: v for k, v in data.items() if k not in ('assigned_to_ids', 'role_ids', 'assigned_to')}
+        created = []
+        with transaction.atomic():
+            for uid in sorted(wanted):
+                serializer = self.get_serializer(data={**base, 'assigned_to': uid})
+                serializer.is_valid(raise_exception=True)
+                created.append(serializer.save(created_by=request.user, assigned_at=timezone.now()))
+        for task in created:
+            notify_assigned(task)
+        return Response(self.get_serializer(created, many=True).data, status=201)
 
     def update(self, request, *args, **kwargs):
         self._require_manager()

@@ -257,7 +257,9 @@ class Etudiant(models.Model):
     birth_place = models.CharField(max_length=100, null=True, blank=True)
     nni = models.CharField(max_length=100, null=True, blank=True)
     date_inscription = models.DateField(default=date.today)
-    date_count = models.DateField(auto_now_add=True)
+    # «تاريخ التسجيل» (registration date). Was auto_now_add (locked forever); now editable,
+    # still today's date by default. date_inscription above is «تاريخ التسديد» (payments start).
+    date_count = models.DateField(default=date.today)
     student_photo = models.ImageField(upload_to=upload_student_photo, null=True, blank=True)
 
     payment_nature = models.CharField(
@@ -1368,13 +1370,16 @@ class EtudiantCertified(models.Model):
     ]
 
     full_name = models.CharField(max_length=255)
-    NNI = models.CharField(max_length=50)
-    phone = models.CharField(max_length=20)
+    NNI = models.CharField(max_length=50, blank=True, default='')
+    phone = models.CharField(max_length=20, blank=True, default='')
 
     date = models.DateField()
-    birth_date = models.DateField()
+    birth_date = models.DateField(null=True, blank=True)
 
-    birth_city = models.CharField(max_length=255)
+    birth_city = models.CharField(max_length=255, blank=True, default='')
+
+    # الأستاذ المجيز (for الطلاب المجازون)
+    teacher_ijaza = models.CharField(max_length=255, blank=True, default='')
 
     photo = models.ImageField(upload_to=upload_student_photo, null=True, blank=True)
 
