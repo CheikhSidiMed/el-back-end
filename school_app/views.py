@@ -4787,14 +4787,22 @@ def _dailly_report(request):
     start_date = request.GET.get("start_date", today)
     end_date = request.GET.get("end_date", today)
 
-    # 🔹 Utilisateur par défaut = user connecté
-    user_id = request.GET.get("user_id", request.user.id)
+    # 🔹 Utilisateur: admin_g choisit un utilisateur ou «الكل» (pas de user_id → tous les utilisateurs);
+    #    les autres rôles ne voient que leurs propres opérations.
+    role = getattr(getattr(request.user, "role", None), "title", None)
+    if role == "admin_g" or request.user.is_superuser:
+        user_id = request.GET.get("user_id") or None
+    else:
+        user_id = request.user.id
 
     # Bank transfers belong to the bank's owner, not the transfer creator
-    tx_user_filter = (
-        Q(transfer_ref__isnull=True, user_id=user_id) |
-        Q(transfer_ref__isnull=False, bank__user_id=user_id)
-    )
+    if user_id:
+        tx_user_filter = (
+            Q(transfer_ref__isnull=True, user_id=user_id) |
+            Q(transfer_ref__isnull=False, bank__user_id=user_id)
+        )
+    else:
+        tx_user_filter = Q()
 
     # ---- Transactions dans l'intervalle ----
     transactions = Transaction.objects.filter(
@@ -4803,7 +4811,25 @@ def _dailly_report(request):
         is_paiy_month=False
     ).filter(tx_user_filter).order_by("date")
 
-    serializer = TransactionSerializer(transactions, many=True)
+    # every nested object of TransactionSerializer loaded in bulk (was ~9 queries per row)
+    student_paths = ("student", "inscription__student")
+    rows = transactions.select_related(
+        "bank__user", "agent__user_account", "account__category", "garant__account__category",
+        "employee__branche", "employee__job", "inscription__activity",
+        *[f"{p}__{r}" for p in student_paths for r in ("level", "branche", "classe__branche", "agent__user_account")],
+    ).prefetch_related(
+        "receipt_payments__receipt",
+        *[f"{p}__classe__employees__{r}" for p in student_paths for r in ("branche", "job")],
+    )
+    student_ids = set()
+    for tx in rows:
+        student_ids.update(i for i in (tx.student_id, tx.inscription.student_id if tx.inscription else None) if i)
+    last_ahzab = dict(
+        MonthlyReport.objects.filter(student_id__in=student_ids, ahzab__isnull=False).exclude(ahzab="")
+        .order_by("student_id", "-created_at").distinct("student_id").values_list("student_id", "ahzab")
+    )
+    # no "request" in the context: photo URLs stay relative, as before
+    serializer = TransactionSerializer(rows, many=True, context={"last_ahzab": last_ahzab})
 
     # ---- Totaux période ----
     total_plus_bank = transactions.filter(type="plus").exclude(bank__category=1)\
@@ -5714,10 +5740,15 @@ def create_suspension(request):
             for month in unpaid_months
         )
         
+        kind = data.get('kind') or 'temporary'
+        if kind not in dict(Suspension.KIND_CHOICES):
+            return Response({"error": "نوع الانقطاع غير صالح"}, status=400)
+
         # Create suspension record
         with transaction.atomic():
             suspension = Suspension.objects.create(
                 student=student,
+                kind=kind,
                 reason=data['reason'],
                 suspend_date=suspend_date,
                 monthly_fee=monthly_fee,

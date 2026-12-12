@@ -2,6 +2,8 @@ from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from .views import *
 from .task_views import TaskViewSet, TaskNotificationViewSet
+from .interruption_views import interruption_stats, student_interruptions, interruption_student_search
+from . import dashboard_views as dash
 from rest_framework_simplejwt.views import TokenRefreshView
 
 router = DefaultRouter()
@@ -100,6 +102,17 @@ urlpatterns = [
     path('api/etudents-count-by-classes/<int:classe_id>/', ClasseEffectifAPIView.as_view(), name='etudents-count-by-classe'),
     path('api/suspensions-create/', create_suspension, name='suspension-create'),
     path('api/suspensions-reactivate/<int:student_id>/', reactivate_student, name='suspension-reactivate'),
+    path('api/interruptions/stats/', interruption_stats, name='interruption-stats'),
+    path('api/interruptions/students/', interruption_student_search, name='interruption-student-search'),
+    path('api/dashboard/overview/', dash.dashboard_overview, name='dashboard-overview'),
+    path('api/dashboard/students/', dash.dashboard_students, name='dashboard-students'),
+    path('api/dashboard/student/<int:student_id>/', dash.dashboard_student, name='dashboard-student'),
+    path('api/dashboard/alerts/', dash.dashboard_alerts, name='dashboard-alerts'),
+    path('api/dashboard/settings/', dash.dashboard_settings, name='dashboard-settings'),
+    path('api/dashboard/export/', dash.dashboard_export, name='dashboard-export'),
+    path('api/dashboard/month-progress/', dash.month_progress, name='dashboard-month-progress'),
+    path('api/quran/locate-levels/', dash.quran_locate_levels, name='quran-locate-levels'),
+    path('api/interruptions/student/<int:student_id>/', student_interruptions, name='student-interruptions'),
     path("api/bank-transfer/", BankTransferView.as_view(), name="bank-transfer"),
     path('participant/assign/', assign_participants, name='assign-participants'),
     path('api/participant-by-competition/', participants_by_competition, name='participants-by-competition'),

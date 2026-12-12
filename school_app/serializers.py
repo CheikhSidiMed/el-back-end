@@ -181,6 +181,10 @@ class EtudiantSerializer(serializers.ModelSerializer):
         fields = '__all__'
     
     def get_last_ahzab(self, obj):
+        # bulk lists (e.g. the daily report) pass {student_id: ahzab} in the context → no query per row
+        known = self.context.get('last_ahzab') if hasattr(self, 'context') else None
+        if known is not None:
+            return known.get(obj.id)
         last_report = (MonthlyReport.objects
                        .filter(student=obj, ahzab__isnull=False)
                        .exclude(ahzab='')
@@ -485,8 +489,9 @@ class TransactionSerializer(serializers.ModelSerializer):
         fields = '__all__'
         
     def get_receipt_id(self, obj):
-        receipt_payment = obj.receipt_payments.first()
-        return receipt_payment.receipt.receipt_id if receipt_payment else None
+        # .all() uses prefetch_related('receipt_payments__receipt') when present (first by pk, as before)
+        payments = sorted(obj.receipt_payments.all(), key=lambda p: p.pk)
+        return payments[0].receipt.receipt_id if payments else None
 
 class UtilisateurRegisterSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True)

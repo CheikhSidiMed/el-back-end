@@ -424,6 +424,31 @@ class MonthlyReport(models.Model):
     def __str__(self):
         return f"{self.student.full_name} - {self.month} {self.year}"
 
+
+class ReportParseCache(models.Model):
+    """Parsed values of one «الحصيلة الشهرية» row for the education dashboard (pedagogy.py).
+    `sig` = hash of the source texts + parser version: a row whose texts changed is re-parsed,
+    so the cache never serves stale values. Derived data only — safe to empty at any time."""
+    report = models.OneToOneField(MonthlyReport, on_delete=models.CASCADE, primary_key=True, related_name='parsed')
+    sig = models.CharField(max_length=32)
+    ahzab = models.FloatField(null=True)
+    thmn = models.FloatField(null=True)
+    daily = models.FloatField(null=True)
+    daily_approx = models.BooleanField(default=False)
+    tehji = models.BooleanField(default=False)
+    unreadable_ahzab = models.BooleanField(default=False)
+    unreadable_thmn = models.BooleanField(default=False)
+    unreadable_daily = models.BooleanField(default=False)
+
+
+class LevelDistanceCache(models.Model):
+    """Distance in أثمان between two «المستوى» texts (quran_index), per hizb of the hint.
+    `key` = hash of (prev, cur, hint bucket, matcher version). distance null = not comparable.
+    Derived data only — safe to empty at any time."""
+    key = models.CharField(max_length=32, primary_key=True)
+    distance = models.FloatField(null=True)
+
+
 class QuarterlyReport(models.Model):
     QUARTER_CHOICES = [
         ('Q1', 'الفصل الأول'),
@@ -1015,6 +1040,31 @@ class PaiementTransations(models.Model):
     def __str__(self):
         return f"{self.etudiant.student_name} - Mois: {self.month} - {self.academic_year.year}"
 
+class DashboardSettings(models.Model):
+    """Configurable thresholds of the education dashboard (single row, id=1)."""
+    # adherence = real الحصيلة ÷ expected (مقدار الحفظ × study days)
+    ahead_ratio = models.FloatField(default=1.10, verbose_name='متقدم إذا تجاوزت النسبة')
+    on_plan_ratio = models.FloatField(default=0.90, verbose_name='ملتزم إذا تجاوزت النسبة')
+    late_ratio = models.FloatField(default=0.60, verbose_name='متأخر إذا تجاوزت النسبة (وإلا متعثر)')
+    # study days, Python weekday numbers (Mon=0 … Sun=6); default Saturday→Wednesday
+    study_weekdays = models.CharField(max_length=20, default='5,6,0,1,2')
+    sessions_per_day = models.PositiveSmallIntegerField(default=2)
+    # alerts
+    alert_absences_30d = models.PositiveSmallIntegerField(default=8, verbose_name='غياب متكرر: عدد الحصص خلال 30 يوماً')
+    alert_long_absence_days = models.PositiveSmallIntegerField(default=7, verbose_name='غياب مطوّل: أيام دراسة متتالية')
+    alert_open_interruption_days = models.PositiveSmallIntegerField(default=90, verbose_name='انقطاع غير مسوّى بعد (يوم)')
+    alert_no_report_months = models.PositiveSmallIntegerField(default=2, verbose_name='لا حصيلة منذ (شهر)')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @classmethod
+    def get(cls):
+        obj, _ = cls.objects.get_or_create(id=1)
+        return obj
+
+    def weekdays(self):
+        return {int(x) for x in self.study_weekdays.split(',') if x.strip().isdigit()}
+
+
 class Suspension(models.Model):
     """Model to store student suspension information with unpaid months details"""
     
@@ -1031,6 +1081,17 @@ class Suspension(models.Model):
         verbose_name='الطالب'
     )
     
+    # نوع الانقطاع — used by the statistics (temporary vs justified vs withdrawal)
+    KIND_CHOICES = [
+        ('temporary', 'انقطاع مؤقت'),
+        ('justified', 'توقف مبرر'),
+        ('withdrawal', 'انسحاب نهائي'),
+    ]
+    kind = models.CharField(max_length=20, choices=KIND_CHOICES, default='temporary',
+                            verbose_name='نوع الانقطاع')
+    # True for periods rebuilt from old data (student.date_desectivation) by migration 0114
+    is_backfilled = models.BooleanField(default=False)
+
     # Basic suspension info
     reason = models.TextField(verbose_name='سبب التعليق')
     suspend_date = models.DateField(verbose_name='تاريخ التعليق')

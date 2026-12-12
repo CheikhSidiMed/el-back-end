@@ -7,6 +7,7 @@ import io
 import os
 import re
 import unicodedata
+from functools import lru_cache
 
 import arabic_reshaper
 from bidi.algorithm import get_display
@@ -69,6 +70,12 @@ def ar(text) -> str:
     """Logical Arabic/mixed text → visual order for ReportLab's left-to-right canvas."""
     if text is None or text == "":
         return ""
+    return _ar(str(text))
+
+
+@lru_cache(maxsize=50000)
+def _ar(text: str) -> str:
+    # cached: names, labels and amounts repeat across the rows of a report
     _register_font()
     kept = []
 
@@ -83,12 +90,19 @@ def ar(text) -> str:
     return s
 
 
+@lru_cache(maxsize=50000)
+def _shaped_width(text: str, size: float) -> float:
+    """Width of the shaped text — the visual reordering of ar() does not change the width."""
+    _register_font()
+    return pdfmetrics.stringWidth(_fallback_missing_forms(arabic_reshaper.reshape(text)), FONT, size)
+
+
 def _wrap(text: str, max_w: float, size: float) -> str:
     """Wrap logical text into lines that fit max_w, then convert each line to visual order."""
     lines, cur = [], []
     for word in str(text).split():
         trial = " ".join(cur + [word])
-        if cur and pdfmetrics.stringWidth(ar(trial), FONT, size) > max_w:
+        if cur and _shaped_width(trial, size) > max_w:
             lines.append(ar(" ".join(cur)))
             cur = [word]
         else:
