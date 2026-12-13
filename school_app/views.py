@@ -802,6 +802,15 @@ class AccountCategoryViewSet(viewsets.ModelViewSet):
     queryset = AccountCategory.objects.all()
     serializer_class = AccountCategorySerializer
 
+    def destroy(self, request, *args, **kwargs):
+        category = self.get_object()
+        n = category.accounts.count()
+        if n:
+            return Response(
+                {'detail': f'لا يمكن حذف الفئة «{category.name}» لأنها مرتبطة بـ {n} حساب. احذف الحسابات أو انقلها إلى فئة أخرى أولاً.'},
+                status=status.HTTP_400_BAD_REQUEST)
+        return super().destroy(request, *args, **kwargs)
+
 class InscriptionViewSet(viewsets.ModelViewSet):
     queryset = Inscription.objects.all()
     serializer_class = InscriptionSerializer
@@ -821,6 +830,20 @@ class JobViewSet(viewsets.ModelViewSet):
 class AccountViewSet(viewsets.ModelViewSet):
     queryset = Account.objects.all()
     serializer_class = AccountSerializer
+
+    def destroy(self, request, *args, **kwargs):
+        account = self.get_object()
+        links = [
+            (account.transactions.count(), 'عملية مالية'),
+            (account.receipts.count(), 'وصل'),
+            (Garant.objects.filter(account=account).count(), 'كفيل'),
+        ]
+        used = [f'{n} {label}' for n, label in links if n]
+        if used:
+            return Response(
+                {'detail': f'لا يمكن حذف الحساب «{account.name}» لأنه مرتبط بـ ' + ' و '.join(used) + '.'},
+                status=status.HTTP_400_BAD_REQUEST)
+        return super().destroy(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
         from rest_framework import status as drf_status
@@ -846,12 +869,22 @@ class AccountViewSet(viewsets.ModelViewSet):
                         type=opening_type,
                         description='الرصيد الافتتاحي',
                         user=request.user,
+                        is_opening=True,
                     )
             except Exception:
                 pass
 
         headers = self.get_success_headers(serializer.data)
         return Response(serializer.data, status=drf_status.HTTP_201_CREATED, headers=headers)
+
+    @action(detail=False, methods=['get'], url_path='next-number')
+    def next_number(self, request):
+        """GET ?category=<id>[&exclude=<account id>] → {"number": "1003"|null}"""
+        cat = AccountCategory.objects.filter(pk=request.GET.get('category') or 0).first()
+        if not cat:
+            return Response({'number': None})
+        return Response({'number': cat.next_account_number(exclude_id=request.GET.get('exclude') or None),
+                         'start_number': cat.start_number})
 
     @action(detail=False, methods=['get'], url_path='totals')
     def totals(self, request):
@@ -1008,14 +1041,17 @@ class TransactionViewSet(viewsets.ModelViewSet):
                     partner_old_amount = Decimal(str(partner.paid_amount))
                     partner_old_type = partner.type
                     partner_bank = partner.bank
-                    # Reverse old partner bank balance
+                    partner_account = partner.account   # bank → account transfer
+                    # Reverse old partner balance
                     partner_reverse = 'minus' if partner_old_type == 'plus' else 'plus'
                     adjust(partner_bank, 'balance', partner_old_amount, partner_reverse)
+                    adjust(partner_account, 'balance', partner_old_amount, partner_reverse)
                     # Update partner amount and apply new balance
                     partner.paid_amount = new_amount
                     partner._skip_signal = True
                     partner.save(update_fields=['paid_amount'])
                     adjust(partner_bank, 'balance', new_amount, partner_old_type)
+                    adjust(partner_account, 'balance', new_amount, partner_old_type)
 
             return updated_tx
 
@@ -1620,6 +1656,15 @@ class BankAccountViewSet(viewsets.ModelViewSet):
     queryset = BankAccount.objects.all()
     serializer_class = BankAccountSerializer
 
+    def destroy(self, request, *args, **kwargs):
+        bank = self.get_object()
+        n = bank.transactions.count()
+        if n:
+            return Response(
+                {'detail': f'لا يمكن حذف البنك «{bank.bank_name}» لأنه مرتبط بـ {n} عملية مالية.'},
+                status=status.HTTP_400_BAD_REQUEST)
+        return super().destroy(request, *args, **kwargs)
+
     def create(self, request, *args, **kwargs):
         from rest_framework import status as drf_status
         opening_balance = request.data.get('opening_balance')
@@ -1644,6 +1689,7 @@ class BankAccountViewSet(viewsets.ModelViewSet):
                         type=opening_type,
                         description='الرصيد الافتتاحي',
                         user=request.user,
+                        is_opening=True,
                     )
             except Exception:
                 pass
@@ -2995,14 +3041,21 @@ class BankTransferView(APIView):
         serializer = BankTransferSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        source = BankAccount.objects.get(id=serializer.validated_data["source_bank_id"])
-        destination = BankAccount.objects.get(id=serializer.validated_data["destination_bank_id"])
-        amount = serializer.validated_data["amount"]
-        desc_extra = serializer.validated_data.get("description", "")
+        data = serializer.validated_data
+        source = BankAccount.objects.get(id=data["source_bank_id"])
+        to_account = data.get("destination_type") == "account"
+        if to_account:
+            destination = Account.objects.get(id=data["destination_account_id"])
+            dest_label = f"الحساب {destination.name} ({destination.number or '—'})"
+        else:
+            destination = BankAccount.objects.get(id=data["destination_bank_id"])
+            dest_label = f"حساب {destination.bank_name} ({destination.account_number})"
+        amount = data["amount"]
+        desc_extra = data.get("description", "")
 
         description = (
             f"نقل الأموال من حساب {source.bank_name} ({source.account_number}) "
-            f"إلى حساب {destination.bank_name} ({destination.account_number})"
+            f"إلى {dest_label}"
         )
         if desc_extra:
             description += f" {{ {desc_extra} }}"
@@ -3022,9 +3075,9 @@ class BankTransferView(APIView):
                 transfer_ref=ref,
             )
 
-            # 🔺 Transaction crédit (destination)
+            # 🔺 Transaction crédit (destination): a bank, or an account (no bank: not cash)
             Transaction.objects.create(
-                bank=destination,
+                **({"account": destination} if to_account else {"bank": destination}),
                 paid_amount=amount,
                 type="plus",
                 description=description,
@@ -3038,7 +3091,8 @@ class BankTransferView(APIView):
             "message": "تم تحويل الأموال بنجاح",
             "amount": amount,
             "from": source.id,
-            "to": destination.id
+            "to": destination.id,
+            "destination_type": "account" if to_account else "bank",
         })
 
 class ClasseEffectifAPIView(APIView):
@@ -4779,6 +4833,11 @@ def dailly_pdf(request):
     return response
 
 
+# Account side of a bank → account transfer: no bank, so not cash. The bank side
+# (listed with the transfer description) is the cash movement of the daily report.
+NOT_CASH_TRANSFER_LEG = Q(transfer_ref__isnull=False, bank__isnull=True)
+
+
 def _dailly_report(request):
     """Data of the daily report — shared by the JSON endpoint and the PDF."""
     today = date.today()
@@ -4805,11 +4864,13 @@ def _dailly_report(request):
         tx_user_filter = Q()
 
     # ---- Transactions dans l'intervalle ----
+    # opening balances (الرصيد الافتتاحي) are not operations of the day: never listed here
     transactions = Transaction.objects.filter(
         date__date__gte=start_date,
         date__date__lte=end_date,
-        is_paiy_month=False
-    ).filter(tx_user_filter).order_by("date")
+        is_paiy_month=False,
+        is_opening=False,
+    ).filter(tx_user_filter).exclude(NOT_CASH_TRANSFER_LEG).order_by("date")
 
     # every nested object of TransactionSerializer loaded in bulk (was ~9 queries per row)
     student_paths = ("student", "inscription__student")
@@ -4845,9 +4906,13 @@ def _dailly_report(request):
         .aggregate(s=Sum("paid_amount"))["s"] or 0
 
     # ---- Solde avant start_date ----
+    # A bank's opening balance is money already there: it counts in the previous balance
+    # (from its date on), never as an entry of the period. An account's opening balance
+    # (no bank) is not cash and stays out.
     before_tx = Transaction.objects.filter(
-        date__date__lt=start_date,
-    ).filter(tx_user_filter)
+        Q(date__date__lt=start_date, is_opening=False) |
+        Q(is_opening=True, bank__isnull=False, date__date__lte=end_date)
+    ).filter(tx_user_filter).exclude(NOT_CASH_TRANSFER_LEG)
 
     before_plus_bank = before_tx.filter(type="plus").exclude(bank__category=1)\
         .aggregate(s=Sum("paid_amount"))["s"] or 0
@@ -4949,8 +5014,8 @@ def filter_transactions_account(request):
     opening_txns = []
     if account_id:
         opening_qs = Transaction.objects.select_related('bank').filter(
+            Q(is_opening=True) | Q(description='الرصيد الافتتاحي'),
             account_id=account_id,
-            description='الرصيد الافتتاحي'
         ).exclude(id__in=transactions.values_list('id', flat=True))
         opening_txns = list(opening_qs)
 

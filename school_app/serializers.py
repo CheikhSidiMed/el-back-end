@@ -1,3 +1,4 @@
+from decimal import Decimal
 from rest_framework import serializers
 from .models import SchoolNotification, LibraryCategory, LibraryBook, Branche, Classe, Niveau, Agent, Etudiant, Mois, Exam, Paiement, Inscription, Garant, Attestation, GarantPaiement, SalaryPayment, Employee, Job, BankAccount, Receipt, ReceiptPayment, Utilisateur, Activity, AcademicYear, MonthlyReport, DailyAbsence, StudentFixedAbsence, AccountCategory, Account, Transaction, Permission, Suspension, AbsenceActivity, AbsElmhdara, Competition, Tasfiya, Juge, Participant, Evaluation, CompetitionLevel, PaiementTransations, EtudiantCertified, QuarterlyReport, EvaluationResult, EvaluationPeriod, EvaluationMonthResult, ExitCertificate, DeliveryReceipt, DeliveryPeriod, TehejiReport
 from .models import normalize_mr_phone
@@ -334,6 +335,27 @@ class AccountSerializer(serializers.ModelSerializer):
         model = Account
         fields = '__all__'
 
+    def validate_number(self, value):
+        value = (value or '').strip()
+        if value and not value.isdigit():
+            raise serializers.ValidationError('رقم الحساب يجب أن يكون أرقاماً فقط')
+        if value:
+            qs = Account.objects.filter(number=value)
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(f'رقم الحساب {value} مستعمل في حساب آخر')
+        return value or None
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        # New account without a number: take the category's next number.
+        if not self.instance and not attrs.get('number') and attrs.get('category'):
+            attrs['number'] = attrs['category'].next_account_number()
+        if not self.instance and not attrs.get('number'):
+            raise serializers.ValidationError({'number': 'رقم الحساب مطلوب (حدد رقم البداية للفئة)'})
+        return attrs
+
 class SalaryPaymentSerializer(serializers.ModelSerializer):
 
     class Meta:
@@ -594,16 +616,37 @@ class UtilisateurSerializer(serializers.ModelSerializer):
         return instance
 
 class BankTransferSerializer(serializers.Serializer):
+    """Bank → bank, or bank → account (destination_type='account')."""
     source_bank_id = serializers.IntegerField()
-    destination_bank_id = serializers.IntegerField()
-    amount = serializers.DecimalField(max_digits=10, decimal_places=2)
+    destination_type = serializers.ChoiceField(choices=['bank', 'account'], required=False, default='bank')
+    destination_bank_id = serializers.IntegerField(required=False, allow_null=True)
+    destination_account_id = serializers.IntegerField(required=False, allow_null=True)
+    amount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal('0.01'))
     description = serializers.CharField(required=False, allow_blank=True)
 
     def validate(self, data):
-        if data["source_bank_id"] == data["destination_bank_id"]:
-            raise serializers.ValidationError("لا يمكن التحويل إلى نفس الحساب")
+        source = BankAccount.objects.filter(id=data["source_bank_id"]).first()
+        if not source:
+            raise serializers.ValidationError("البنك المصدر غير موجود")
+        if not source.is_active:
+            raise serializers.ValidationError(f"البنك «{source.bank_name}» معطّل")
 
-        source = BankAccount.objects.get(id=data["source_bank_id"])
+        if data.get("destination_type") == "account":
+            if not data.get("destination_account_id"):
+                raise serializers.ValidationError("اختر الحساب الوجهة")
+            if not Account.objects.filter(id=data["destination_account_id"]).exists():
+                raise serializers.ValidationError("الحساب الوجهة غير موجود")
+        else:
+            if not data.get("destination_bank_id"):
+                raise serializers.ValidationError("اختر البنك الوجهة")
+            if data["source_bank_id"] == data["destination_bank_id"]:
+                raise serializers.ValidationError("لا يمكن التحويل إلى نفس الحساب")
+            dest = BankAccount.objects.filter(id=data["destination_bank_id"]).first()
+            if not dest:
+                raise serializers.ValidationError("البنك الوجهة غير موجود")
+            if not dest.is_active:
+                raise serializers.ValidationError(f"البنك «{dest.bank_name}» معطّل")
+
         if source.balance < data["amount"]:
             raise serializers.ValidationError("الرصيد غير كافٍ")
 

@@ -727,6 +727,7 @@ class BankAccount(models.Model):
     balance = models.DecimalField(max_digits=13, decimal_places=2, default=0)
     category = models.CharField(choices=CATEGORY, null=True, blank=True, default=1)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='bank_accounts')
+    is_active = models.BooleanField(default=True, db_index=True)
         
     class Meta:
         ordering = ['id']
@@ -757,9 +758,33 @@ class AccountCategory(models.Model):
     """
     name = models.CharField(max_length=100, unique=True)
     description = models.TextField(blank=True, null=True)
+    # First account number of this category: 1000 → 1000, 1001, 1002 ...
+    start_number = models.PositiveBigIntegerField(blank=True, null=True)
 
     def __str__(self):
         return self.name
+
+    def next_account_number(self, exclude_id=None):
+        """Next free number: one after the highest number already used in this
+        category (at or above start_number), else start_number. Skips numbers
+        taken by accounts of other categories."""
+        qs = Account.objects.all()
+        if exclude_id:
+            qs = qs.exclude(pk=exclude_id)
+        taken = {n.strip() for n in qs.values_list('number', flat=True) if n}
+        nums = [int(n) for n in qs.filter(category=self).values_list('number', flat=True)
+                if n and n.strip().isdigit()]
+        start = self.start_number
+        if start is not None:
+            nums = [n for n in nums if n >= start]
+            candidate = max(nums) + 1 if nums else start
+        elif nums:
+            candidate = max(nums) + 1
+        else:
+            return None
+        while str(candidate) in taken:
+            candidate += 1
+        return str(candidate)
 
 class Account(models.Model):
     """
@@ -898,6 +923,8 @@ class Transaction(models.Model):
     is_adjustment = models.BooleanField(default=False)
     transfer_ref = models.CharField(max_length=64, null=True, blank=True, db_index=True)
     is_paiy_month = models.BooleanField(default=False)
+    # Opening balance of an account/bank: not an operation of the day (hidden from the daily report)
+    is_opening = models.BooleanField(default=False, db_index=True)
 
     class Meta:
         ordering = ['id']
