@@ -29,15 +29,22 @@ MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.1/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-xcni%5wzj3ph19+__0$k@lme$0pd&h(amr2bq$c53oq=2vnr4l'
-
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+# Local (no .env) -> True ; Docker sets DEBUG=False (docker-compose.yml)
+DEBUG = config('DEBUG', default=True, cast=bool)
+
+# SECURITY WARNING: keep the secret key used in production secret!
+# Production: SECRET_KEY must come from .env. The fallback below is for local dev only.
+SECRET_KEY = config('SECRET_KEY', default='')
+if not SECRET_KEY:
+    if not DEBUG:
+        from django.core.exceptions import ImproperlyConfigured
+        raise ImproperlyConfigured('SECRET_KEY manquant dans .env')
+    SECRET_KEY = 'django-insecure-local-dev-only-not-for-production'
 
 CORS_ALLOW_ALL_ORIGINS = True
 
-ALLOWED_HOSTS = ['*']
+ALLOWED_HOSTS = [h.strip() for h in config('ALLOWED_HOSTS', default='*').split(',') if h.strip()]
 
 # Application definition
 
@@ -132,9 +139,13 @@ AUTH_PASSWORD_VALIDATORS = [
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'rest_framework_simplejwt.authentication.JWTAuthentication',
-        'rest_framework.authentication.BasicAuthentication',
         'rest_framework.authentication.SessionAuthentication',
     ),
+    # Anti brute-force (PIN à 4 chiffres) : limite par IP sur la connexion
+    'DEFAULT_THROTTLE_RATES': {
+        'login': config('LOGIN_THROTTLE', default='5/min'),
+        'password_change': '10/hour',
+    },
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
     ),
@@ -192,6 +203,22 @@ CORS_ORIGIN_ALLOW_ALL = True
 CORS_ALLOW_ALL_HEADERS=True
 
 # ─── Web Push / VAPID ────────────────────────────────────────────────────────
-VAPID_PRIVATE_KEY = '1qbetH9lGAGRVY7FEhKEWPWiNJZxaDJpqEKdPjnSw-E'
-VAPID_PUBLIC_KEY  = 'BGc-2eEVAL0RBu2TfKC-z4_B7NC-moYR9knfH1UgSgSHg-dXCgqLj-GeLRn0045lw5YgTeE-sqptGf_Ndp9iQmg'
+VAPID_PRIVATE_KEY = config('VAPID_PRIVATE_KEY', default='')
+VAPID_PUBLIC_KEY  = config('VAPID_PUBLIC_KEY', default='BGc-2eEVAL0RBu2TfKC-z4_B7NC-moYR9knfH1UgSgSHg-dXCgqLj-GeLRn0045lw5YgTeE-sqptGf_Ndp9iQmg')
 VAPID_CLAIMS      = {'sub': 'mailto:admin@elmanara.com'}
+
+
+# ─── Cache partagé entre les workers Gunicorn (nécessaire pour le throttling) ─
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+        'LOCATION': config('CACHE_DIR', default=os.path.join(BASE_DIR, '.django_cache')),
+    }
+}
+
+# ─── Production hardening (actif seulement quand DEBUG=False) ────────────────
+if not DEBUG:
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    X_FRAME_OPTIONS = 'DENY'
+    SESSION_COOKIE_HTTPONLY = True
+    CSRF_TRUSTED_ORIGINS = [o.strip() for o in config('CSRF_TRUSTED_ORIGINS', default='').split(',') if o.strip()]

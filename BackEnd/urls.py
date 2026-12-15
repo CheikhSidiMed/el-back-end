@@ -18,11 +18,18 @@ from django.contrib import admin
 from django.urls import path, include
 from django.conf import settings
 from django.conf.urls.static import static
+from django.urls import re_path
+from django.views.static import serve as media_serve
 
 urlpatterns = [
     path('', include('school_app.urls')),
     path('api/', include('school_app.urls')),
     path('admin/', admin.site.urls),
 
-] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+]
+
+# Fichiers media (photos...) : servis aussi quand DEBUG=False (static() ne le fait qu'en DEBUG)
+urlpatterns += [
+    re_path(r'^media/(?P<path>.*)$', media_serve, {'document_root': settings.MEDIA_ROOT}),
+]
 

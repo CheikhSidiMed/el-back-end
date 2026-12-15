@@ -34,7 +34,8 @@ from .pagination import EtudiantPagination, AgentPagination
 from rest_framework import filters
 from django.db import transaction as db_transaction
 from .filters import UtilisateurFilter
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAdminUser
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework import parsers
 import django_filters
 from django.db import models
@@ -2976,9 +2977,16 @@ class UtilisateurViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK
         )
 
-    @action(detail=True, methods=['post'], url_path='first-login-change-password', permission_classes=[AllowAny])
+    @action(detail=True, methods=['post'], url_path='first-login-change-password',
+            permission_classes=[IsAuthenticated], throttle_classes=[ScopedRateThrottle])
     def first_login_change_password(self, request, pk=None):
-        user = self.get_object()
+        # Sécurité : seulement l'utilisateur connecté, pour son propre compte,
+        # et seulement s'il doit encore changer son mot de passe.
+        user = request.user
+        if str(pk) != str(user.pk):
+            return Response({"detail": "غير مسموح"}, status=status.HTTP_403_FORBIDDEN)
+        if not getattr(user, 'must_change_password', False):
+            return Response({"detail": "تم تغيير كلمة المرور سابقاً"}, status=status.HTTP_400_BAD_REQUEST)
         new_password = request.data.get('new_password', '')
 
         if not new_password or not str(new_password).isdigit() or len(str(new_password)) != 4:
@@ -2998,6 +3006,8 @@ class UtilisateurViewSet(viewsets.ModelViewSet):
 
 class MyTokenObtainPairView(TokenObtainPairView):
     serializer_class = MyTokenObtainPairSerializer
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'login'
 
     def post(self, request, *args, **kwargs):
         response = super().post(request, *args, **kwargs)
@@ -3031,8 +3041,9 @@ class AcademicYearViewSet(viewsets.ModelViewSet):
         return Response(AcademicYearSerializer(year).data)
 
 class RegisterUserView(generics.CreateAPIView):
+    # Sécurité : création de comptes réservée aux administrateurs (is_staff)
     serializer_class = UtilisateurRegisterSerializer
-    permission_classes = [AllowAny]
+    permission_classes = [IsAdminUser]
 
 class BankTransferView(APIView):
     permission_classes = [IsAuthenticated]

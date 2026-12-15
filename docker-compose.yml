@@ -29,6 +29,8 @@ services:
     environment:
       DB_HOST: mnr_db
       DB_PORT: "5432"
+      DEBUG: "False"
+      CACHE_DIR: /tmp/django_cache
     volumes:
       - .:/app
     ports:
