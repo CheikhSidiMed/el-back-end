@@ -1,0 +1,57 @@
+name: Deploy backend
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:        # bouton "Run workflow" dans l'onglet Actions
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false # jamais deux déploiements en même temps
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Django check (syntax / imports)
+        run: |
+          python -m pip install --quiet -r requirements.txt
+          python -m compileall -q school_app BackEnd
+          python manage.py check
+        env:
+          DB_HOST: localhost   # check n'ouvre pas de connexion à la base
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.SSH_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Upload code (rsync)
+        run: |
+          rsync -az --delete \
+            --exclude '.git/' --exclude '.github/' \
+            --exclude '.env' --exclude 'media/' --exclude 'staticfiles/' \
+            --exclude 'venv/' --exclude '__pycache__/' \
+            -e "ssh -i ~/.ssh/deploy_key" \
+            ./ "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}:${{ secrets.DEPLOY_PATH }}/"
+
+      - name: Build & restart containers
+        run: |
+          ssh -i ~/.ssh/deploy_key "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}" bash -se <<'REMOTE'
+            set -e
+            cd "${{ secrets.DEPLOY_PATH }}"
+            test -f .env || { echo "ERREUR : .env manquant dans $(pwd)"; exit 1; }
+            docker network inspect mnr_app-network >/dev/null 2>&1 || docker network create mnr_app-network
+            docker compose up -d --build
+            docker image prune -f
+            sleep 5
+            docker compose ps
+            docker logs --tail 30 mnr_app
+          REMOTE
