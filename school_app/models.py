@@ -416,6 +416,9 @@ class MonthlyReport(models.Model):
     remarks = models.TextField(blank=True, null=True)
 
     is_archived = models.BooleanField(default=False)
+    # class/branch frozen when archived (student may move later)
+    classe = models.ForeignKey('Classe', on_delete=models.SET_NULL, null=True, blank=True, related_name='monthly_reports')
+    branche = models.ForeignKey('Branche', on_delete=models.SET_NULL, null=True, blank=True, related_name='monthly_reports')
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -486,6 +489,9 @@ class QuarterlyReport(models.Model):
 
     created_at = models.DateTimeField(auto_now_add=True)
     is_archived = models.BooleanField(default=False)
+    # class/branch frozen when archived (student may move later)
+    classe = models.ForeignKey('Classe', on_delete=models.SET_NULL, null=True, blank=True, related_name='quarterly_reports')
+    branche = models.ForeignKey('Branche', on_delete=models.SET_NULL, null=True, blank=True, related_name='quarterly_reports')
 
     class Meta:
         unique_together = ['student', 'quarter', 'year']
@@ -593,6 +599,12 @@ class EvaluationResult(models.Model):
     )
     created_at = models.DateTimeField(auto_now_add=True)
     is_archived = models.BooleanField(default=False)
+    # Class/branch the result belongs to, frozen when the period is archived: a student
+    # later moved to another class/branch still appears in this class's archive.
+    classe = models.ForeignKey(Classe, on_delete=models.SET_NULL, null=True, blank=True,
+                               related_name='evaluation_results')
+    branche = models.ForeignKey(Branche, on_delete=models.SET_NULL, null=True, blank=True,
+                                related_name='evaluation_results')
 
     class Meta:
         unique_together = ['student', 'period']
@@ -622,6 +634,9 @@ class EvaluationMonthResult(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     is_archived = models.BooleanField(default=False)
+    # class/branch frozen when archived (student may move later)
+    classe = models.ForeignKey('Classe', on_delete=models.SET_NULL, null=True, blank=True, related_name='month_eval_results')
+    branche = models.ForeignKey('Branche', on_delete=models.SET_NULL, null=True, blank=True, related_name='month_eval_results')
 
     class Meta:
         unique_together = ['student', 'period']
@@ -728,6 +743,9 @@ class BankAccount(models.Model):
     category = models.CharField(choices=CATEGORY, null=True, blank=True, default=1)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='bank_accounts')
     is_active = models.BooleanField(default=True, db_index=True)
+    # الفئة (same categories as الحسابات) — optional
+    account_category = models.ForeignKey('AccountCategory', on_delete=models.PROTECT,
+                                         null=True, blank=True, related_name='banks')
         
     class Meta:
         ordering = ['id']
@@ -764,16 +782,22 @@ class AccountCategory(models.Model):
     def __str__(self):
         return self.name
 
-    def next_account_number(self, exclude_id=None):
+    def next_account_number(self, exclude_id=None, exclude_bank_id=None):
         """Next free number: one after the highest number already used in this
-        category (at or above start_number), else start_number. Skips numbers
-        taken by accounts of other categories."""
+        category (at or above start_number), else start_number. One sequence for
+        the category's accounts AND banks; skips numbers already used by any
+        account or bank."""
         qs = Account.objects.all()
         if exclude_id:
             qs = qs.exclude(pk=exclude_id)
+        bqs = BankAccount.objects.all()
+        if exclude_bank_id:
+            bqs = bqs.exclude(pk=exclude_bank_id)
         taken = {n.strip() for n in qs.values_list('number', flat=True) if n}
-        nums = [int(n) for n in qs.filter(category=self).values_list('number', flat=True)
-                if n and n.strip().isdigit()]
+        taken |= {n.strip() for n in bqs.values_list('account_number', flat=True) if n}
+        own = list(qs.filter(category=self).values_list('number', flat=True)) + \
+              list(bqs.filter(account_category=self).values_list('account_number', flat=True))
+        nums = [int(n.strip()) for n in own if n and n.strip().isdigit()]
         start = self.start_number
         if start is not None:
             nums = [n for n in nums if n >= start]
@@ -1618,6 +1642,9 @@ class TehejiReport(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     is_archived = models.BooleanField(default=False)
+    # class/branch frozen when archived (student may move later)
+    classe = models.ForeignKey('Classe', on_delete=models.SET_NULL, null=True, blank=True, related_name='teheji_reports')
+    branche = models.ForeignKey('Branche', on_delete=models.SET_NULL, null=True, blank=True, related_name='teheji_reports')
 
     class Meta:
         unique_together = ['student', 'month', 'year']

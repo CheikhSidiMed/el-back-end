@@ -10,4 +10,5 @@ class UtilisateurFilter(django_filters.FilterSet):
 
     def filter_exclude_roles(self, queryset, name, value):
         roles = [r.strip() for r in value.split(',')]
-        return queryset.exclude(role__title__in=roles).exclude(extra_roles__title__in=roles)
+        # main role only: an extra role (e.g. an admin who is also «وكيل») must not hide the user
+        return queryset.exclude(role__title__in=roles)

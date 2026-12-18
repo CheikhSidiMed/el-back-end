@@ -51,6 +51,20 @@ jobs:
             docker network inspect mnr_app-network >/dev/null 2>&1 || docker network create mnr_app-network
             docker compose up -d --build
             docker image prune -f
+
+            # Migrations explicites. Le conteneur lance déjà migrate au démarrage, puis Gunicorn :
+            # on attend que Gunicorn écoute (= sa migration est finie) pour ne pas lancer deux
+            # migrate en même temps. Le déploiement échoue si une migration échoue.
+            echo "Attente du démarrage de mnr_app..."
+            for i in $(seq 1 60); do
+              docker logs mnr_app 2>&1 | grep -q "Listening at" && break
+              if [ "$(docker inspect -f '{{.State.Running}}' mnr_app)" != "true" ]; then
+                echo "ERREUR : mnr_app s'est arrêté"; docker logs --tail 50 mnr_app; exit 1
+              fi
+              sleep 3
+            done
+            docker exec mnr_app python manage.py migrate --noinput
+            docker exec mnr_app python manage.py showmigrations school_app | tail -3
             sleep 5
             docker compose ps
             docker logs --tail 30 mnr_app

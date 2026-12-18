@@ -310,6 +310,8 @@ class DailyAbsenceDetailSerializer(serializers.ModelSerializer):
 class BankAccountSerializer(serializers.ModelSerializer):
     user_detail = serializers.SerializerMethodField(read_only=True)
 
+    account_category_name = serializers.CharField(source='account_category.name', read_only=True, default=None)
+
     def get_user_detail(self, obj):
         if obj.user:
             return {'id': obj.user.id, 'first_name': obj.user.first_name, 'username': obj.user.username}
@@ -549,6 +551,15 @@ class UtilisateurSerializer(serializers.ModelSerializer):
 
     extra_roles = JobSerializer(many=True, read_only=True)
 
+    # suspended = account switched off, or the linked employee is «غير نشط»
+    is_suspended = serializers.SerializerMethodField(read_only=True)
+
+    def get_is_suspended(self, obj):
+        if not obj.is_active:
+            return True
+        emp = getattr(obj, 'employee', None) if hasattr(obj, 'employee') else None
+        return bool(emp is not None and not emp.is_actif)
+
     extra_role_ids = serializers.PrimaryKeyRelatedField(
         queryset=Job.objects.all(),
         many=True,
@@ -571,11 +582,14 @@ class UtilisateurSerializer(serializers.ModelSerializer):
             'classe',
             'branches',
             'branch_ids',
-            'created_at'
+            'created_at',
+            'is_active',
+            'is_suspended',
         ]
         extra_kwargs = {
             'password': {'write_only': True, 'required': False, 'allow_null': True},
-            'created_at': {'read_only': True}
+            'created_at': {'read_only': True},
+            'is_active': {'read_only': True},
         }
 
     def create(self, validated_data):
@@ -616,8 +630,10 @@ class UtilisateurSerializer(serializers.ModelSerializer):
         return instance
 
 class BankTransferSerializer(serializers.Serializer):
-    """Bank → bank, or bank → account (destination_type='account')."""
-    source_bank_id = serializers.IntegerField()
+    """Source: a bank or an account (source_type). Destination: a bank or an account (destination_type)."""
+    source_type = serializers.ChoiceField(choices=['bank', 'account'], required=False, default='bank')
+    source_bank_id = serializers.IntegerField(required=False, allow_null=True)
+    source_account_id = serializers.IntegerField(required=False, allow_null=True)
     destination_type = serializers.ChoiceField(choices=['bank', 'account'], required=False, default='bank')
     destination_bank_id = serializers.IntegerField(required=False, allow_null=True)
     destination_account_id = serializers.IntegerField(required=False, allow_null=True)
@@ -625,21 +641,33 @@ class BankTransferSerializer(serializers.Serializer):
     description = serializers.CharField(required=False, allow_blank=True)
 
     def validate(self, data):
-        source = BankAccount.objects.filter(id=data["source_bank_id"]).first()
-        if not source:
-            raise serializers.ValidationError("البنك المصدر غير موجود")
-        if not source.is_active:
-            raise serializers.ValidationError(f"البنك «{source.bank_name}» معطّل")
+        from_account = data.get("source_type") == "account"
+        if from_account:
+            if not data.get("source_account_id"):
+                raise serializers.ValidationError("اختر الحساب المصدر")
+            source = Account.objects.filter(id=data["source_account_id"]).first()
+            if not source:
+                raise serializers.ValidationError("الحساب المصدر غير موجود")
+        else:
+            if not data.get("source_bank_id"):
+                raise serializers.ValidationError("اختر البنك المصدر")
+            source = BankAccount.objects.filter(id=data["source_bank_id"]).first()
+            if not source:
+                raise serializers.ValidationError("البنك المصدر غير موجود")
+            if not source.is_active:
+                raise serializers.ValidationError(f"البنك «{source.bank_name}» معطّل")
 
         if data.get("destination_type") == "account":
             if not data.get("destination_account_id"):
                 raise serializers.ValidationError("اختر الحساب الوجهة")
+            if from_account and data["source_account_id"] == data["destination_account_id"]:
+                raise serializers.ValidationError("لا يمكن التحويل إلى نفس الحساب")
             if not Account.objects.filter(id=data["destination_account_id"]).exists():
                 raise serializers.ValidationError("الحساب الوجهة غير موجود")
         else:
             if not data.get("destination_bank_id"):
                 raise serializers.ValidationError("اختر البنك الوجهة")
-            if data["source_bank_id"] == data["destination_bank_id"]:
+            if not from_account and data["source_bank_id"] == data["destination_bank_id"]:
                 raise serializers.ValidationError("لا يمكن التحويل إلى نفس الحساب")
             dest = BankAccount.objects.filter(id=data["destination_bank_id"]).first()
             if not dest:
@@ -647,7 +675,8 @@ class BankTransferSerializer(serializers.Serializer):
             if not dest.is_active:
                 raise serializers.ValidationError(f"البنك «{dest.bank_name}» معطّل")
 
-        if source.balance < data["amount"]:
+        # cash check only for banks/funds (accounts are often negative by design)
+        if not from_account and source.balance < data["amount"]:
             raise serializers.ValidationError("الرصيد غير كافٍ")
 
         return data

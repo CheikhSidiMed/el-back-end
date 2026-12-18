@@ -631,22 +631,44 @@ class EtudiantViewSet(viewsets.ModelViewSet):
         if updated.level_id != old_level_id and old_fee > 0:
             self._freeze_past_months_at_old_fee(updated, old_fee)
 
+        # Months the user chose (in the up-fee confirm dialog) to receive the NEW fee;
+        # every other past unpaid month stays frozen at the old fee.
+        apply_new = self.request.data.get('apply_new_fee_months') or []
+
         # When switching to free, freeze past months at the old fee so they remain owed
         if updated.payment_nature == 'free' and old_payment_nature != 'free' and old_fee > 0:
-            self._freeze_past_months_at_old_fee(updated, old_fee)
+            self._freeze_past_months_at_old_fee(updated, old_fee, apply_new)
 
         # When discount changes, freeze past months at the old net fee
-        if updated.discount != old_discount and old_fee > 0:
-            self._freeze_past_months_at_old_fee(updated, old_fee)
+        elif updated.discount != old_discount and old_fee > 0:
+            self._freeze_past_months_at_old_fee(updated, old_fee, apply_new)
 
         return updated
 
-    def _freeze_past_months_at_old_fee(self, student, old_fee):
+    def _freeze_past_months_at_old_fee(self, student, old_fee, apply_new=None):
+        """Past unpaid months keep the old fee (a Paiement row is created at the old amount).
+        Months listed in apply_new ([{academic_year: '2026-2027', month: 11}, ...]) take the
+        student's NEW fee instead: no frozen row, and an existing unpaid/partial row is re-priced."""
         import datetime as dt_mod
         today = timezone.localdate()
         inscription_date = student.date_inscription
         if not inscription_date:
             return
+
+        apply_keys = set()
+        for item in (apply_new or []):
+            try:
+                apply_keys.add((str(item.get('academic_year')), int(item.get('month'))))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        new_fee = Decimal('0') if student.payment_nature == 'free' else Decimal(str(student.remaining or 0))
+
+        def due_for(fee, cal_year, month):
+            if cal_year == inscription_date.year and month == inscription_date.month:
+                days_in_month = monthrange(cal_year, month)[1]
+                proportion = _inscription_month_proportion(inscription_date.day, days_in_month)
+                return (fee * proportion).quantize(Decimal("0.01"))
+            return fee
 
         insc_month_start = dt_mod.date(inscription_date.year, inscription_date.month, 1)
         cur_month_start  = dt_mod.date(today.year, today.month, 1)
@@ -667,19 +689,23 @@ class EtudiantViewSet(viewsets.ModelViewSet):
                 if month_date >= cur_month_start:
                     break  # current or future month — stop
 
-                already_exists = Paiement.objects.filter(
+                existing = Paiement.objects.filter(
                     etudiant=student,
                     academic_year=ay,
                     month=month
-                ).exists()
-                if not already_exists:
-                    # Prorate inscription month
-                    if cal_year == inscription_date.year and month == inscription_date.month:
-                        days_in_month = monthrange(cal_year, month)[1]
-                        proportion = _inscription_month_proportion(inscription_date.day, days_in_month)
-                        due = (old_fee * proportion).quantize(Decimal("0.01"))
-                    else:
-                        due = old_fee
+                ).first()
+
+                if (str(ay.year), month) in apply_keys:
+                    # new fee for this month: re-price an unpaid/partial row, else leave it to the live fee
+                    if existing and existing.remaining_amount > 0:
+                        new_due = due_for(new_fee, cal_year, month)
+                        existing.due_amount = new_due
+                        existing.remaining_amount = max(new_due - existing.paid_amount, Decimal('0.00'))
+                        existing.save(update_fields=['due_amount', 'remaining_amount'])
+                    continue
+
+                if not existing:
+                    due = due_for(old_fee, cal_year, month)
                     Paiement.objects.create(
                         etudiant=student,
                         academic_year=ay,
@@ -806,9 +832,11 @@ class AccountCategoryViewSet(viewsets.ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         category = self.get_object()
         n = category.accounts.count()
-        if n:
+        nb = category.banks.count()
+        if n or nb:
+            parts = ([f'{n} حساب'] if n else []) + ([f'{nb} بنك'] if nb else [])
             return Response(
-                {'detail': f'لا يمكن حذف الفئة «{category.name}» لأنها مرتبطة بـ {n} حساب. احذف الحسابات أو انقلها إلى فئة أخرى أولاً.'},
+                {'detail': f'لا يمكن حذف الفئة «{category.name}» لأنها مرتبطة بـ {" و".join(parts)}. انقلها إلى فئة أخرى أولاً.'},
                 status=status.HTTP_400_BAD_REQUEST)
         return super().destroy(request, *args, **kwargs)
 
@@ -880,11 +908,12 @@ class AccountViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'], url_path='next-number')
     def next_number(self, request):
-        """GET ?category=<id>[&exclude=<account id>] → {"number": "1003"|null}"""
+        """GET ?category=<id>[&exclude=<account id>][&exclude_bank=<bank id>] → {"number": "1003"|null}"""
         cat = AccountCategory.objects.filter(pk=request.GET.get('category') or 0).first()
         if not cat:
             return Response({'number': None})
-        return Response({'number': cat.next_account_number(exclude_id=request.GET.get('exclude') or None),
+        return Response({'number': cat.next_account_number(exclude_id=request.GET.get('exclude') or None,
+                                                           exclude_bank_id=request.GET.get('exclude_bank') or None),
                          'start_number': cat.start_number})
 
     @action(detail=False, methods=['get'], url_path='totals')
@@ -2197,6 +2226,26 @@ class SalaryPaymentViewSet(viewsets.ModelViewSet):
 
         return Response({"success": True, "message": msg})
 
+def archived_in_class_q(classe_id):
+    """Archived reports of a class: the class frozen at archive time; rows archived
+    before that snapshot existed fall back to the student's current class."""
+    return Q(classe_id=classe_id) | Q(classe__isnull=True, student__classe_id=classe_id)
+
+
+def archive_snapshot(classe_id):
+    """Fields frozen on archive: the class and its branch."""
+    classe = Classe.objects.filter(pk=classe_id).first()
+    return {'classe_id': classe.id if classe else None,
+            'branche_id': classe.branche_id if classe else None}
+
+
+def mark_moved(item, student, classe_id):
+    """Archived row of a student moved since to another class: say where they are now."""
+    if student is not None and student.classe_id and str(student.classe_id) != str(classe_id):
+        item['current_classe'] = getattr(student.classe, 'nom', None)
+        item['current_branche'] = getattr(student.branche, 'nom', None) if student.branche_id else None
+
+
 class MonthlyReportViewSet(viewsets.ModelViewSet):
     queryset = MonthlyReport.objects.all()
     serializer_class = MonthlyReportSerializer
@@ -2228,20 +2277,16 @@ class MonthlyReportViewSet(viewsets.ModelViewSet):
 
         # Is this month already archived?
         is_archived = MonthlyReport.objects.filter(
-            student__classe_id=classe_id, month=month, year=year, is_archived=True
+            archived_in_class_q(classe_id), month=month, year=year, is_archived=True
         ).exists()
 
         # =========================
         # BASE FILTER
         # =========================
         base_filter = {
-            "student__classe_id": classe_id,
             "month": month,
             "year": year
         }
-        # When archived, only return the archived records (ignore new students added after)
-        if is_archived:
-            base_filter["is_archived"] = True
 
         prev_filter = {
             "student__classe_id": classe_id,
@@ -2274,7 +2319,19 @@ class MonthlyReportViewSet(viewsets.ModelViewSet):
             absence_filter["student_id"] = student_id
 
         # -------- CURRENT REPORTS --------
-        reports_qs = MonthlyReport.objects.filter(**base_filter).select_related('student')
+        if is_archived:
+            # frozen list: students archived in this class, even if moved since
+            reports_qs = MonthlyReport.objects.filter(
+                archived_in_class_q(classe_id), is_archived=True, **base_filter)
+            archived_ids = list(reports_qs.values_list('student_id', flat=True))
+            for f in (prev_filter, absence_filter):
+                f.pop("student__classe_id", None)
+                f["student_id__in"] = archived_ids
+        else:
+            # live list; months archived in another class stay in that class's archive
+            reports_qs = MonthlyReport.objects.filter(
+                student__classe_id=classe_id, **base_filter).exclude(is_archived=True)
+        reports_qs = reports_qs.select_related('student', 'student__classe', 'student__branche')
 
         # -------- SERIALIZE ONCE --------
         serialized_data = MonthlyReportSerializer(reports_qs, many=True).data
@@ -2339,6 +2396,8 @@ class MonthlyReportViewSet(viewsets.ModelViewSet):
             # -------- STUDENT INFO (for suspended students) --------
             item['student_name'] = report.student.student_name
             item['student_etat'] = report.student.etat
+            if is_archived:
+                mark_moved(item, report.student, classe_id)
 
             data.append(item)
 
@@ -2384,7 +2443,7 @@ class MonthlyReportViewSet(viewsets.ModelViewSet):
             current_level__isnull=True,
             ahzab__isnull=True,
             memorization_amount__isnull=True,
-        ).update(is_archived=True)
+        ).update(is_archived=True, **archive_snapshot(classe_id))
 
         return Response({'archived': updated})
 
@@ -2394,7 +2453,7 @@ class MonthlyReportViewSet(viewsets.ModelViewSet):
         month = request.data.get('month')
         year = request.data.get('year')
         updated = MonthlyReport.objects.filter(
-            student__classe_id=classe_id, month=month, year=year, is_archived=True,
+            archived_in_class_q(classe_id), month=month, year=year, is_archived=True,
         ).update(is_archived=False)
         return Response({'unarchived': updated})
 
@@ -2405,8 +2464,16 @@ class MonthlyReportViewSet(viewsets.ModelViewSet):
         updated = 0
         saved_reports = []
 
+        # archived months are frozen: never overwritten (e.g. from a student's new class)
+        frozen = set(MonthlyReport.objects.filter(
+            is_archived=True,
+            student_id__in=[d.get('student') for d in reports],
+        ).values_list('student_id', 'month', 'year'))
+
         with transaction.atomic():
             for data in reports:
+                if (int(data['student']), data['month'], str(data['year'])) in frozen:
+                    continue
 
                 obj, is_created = MonthlyReport.objects.update_or_create(
                     student_id=data['student'],
@@ -2562,6 +2629,12 @@ class EvaluationResultViewSet(viewsets.ModelViewSet):
 
         return Response(data)
 
+    @staticmethod
+    def _archived_in_class_q(classe_id):
+        """Archived results of a class: the class frozen at archive time; old rows archived
+        before that snapshot existed fall back to the student's current class."""
+        return Q(classe_id=classe_id) | Q(classe__isnull=True, student__classe_id=classe_id)
+
     @action(detail=False, methods=['get'], url_path='bulk-get')
     def bulk_get(self, request):
         classe_id  = request.query_params.get('classe')
@@ -2570,29 +2643,42 @@ class EvaluationResultViewSet(viewsets.ModelViewSet):
         start_date = request.query_params.get('start_date')  # YYYY-MM-DD
         end_date   = request.query_params.get('end_date')    # YYYY-MM-DD
 
-        base_filter = {
-            "student__classe_id": classe_id,
-            "period_id": period_id,
-        }
-        if student_id:
-            base_filter["student_id"] = student_id
-
-        is_archived = EvaluationResult.objects.filter(
-            student__classe_id=classe_id, period_id=period_id, is_archived=True
-        ).exists() if not student_id else False
+        archived_qs = EvaluationResult.objects.filter(
+            self._archived_in_class_q(classe_id), period_id=period_id, is_archived=True)
+        is_archived = archived_qs.exists() if not student_id else False
 
         if is_archived:
-            base_filter["is_archived"] = True
+            # frozen list: students archived in this class, even if moved since
+            reports_qs = archived_qs
+        else:
+            # live list; results archived in another class stay in that class's archive
+            reports_qs = (EvaluationResult.objects
+                          .filter(student__classe_id=classe_id, period_id=period_id)
+                          .exclude(is_archived=True))
+        if student_id:
+            reports_qs = reports_qs.filter(student_id=student_id)
 
-        reports_qs = EvaluationResult.objects.filter(**base_filter).select_related('student', 'period').order_by('-result')
+        reports_qs = reports_qs.select_related('student', 'student__classe', 'student__branche', 'period').order_by('-result')
         data = list(EvaluationResultSerializer(reports_qs, many=True).data)
+
+        # where each archived student is now (shown when moved to another class/branch)
+        if is_archived:
+            now = {r.student_id: r.student for r in reports_qs}
+            for item in data:
+                st = now.get(item['student'])
+                if st is not None and st.classe_id and str(st.classe_id) != str(classe_id):
+                    item['current_classe'] = getattr(st.classe, 'nom', None)
+                    item['current_branche'] = getattr(st.branche, 'nom', None) if st.branche_id else None
 
         # ---- absence count per student in the requested date range ----
         if start_date and end_date:
             abs_filter = {
-                "student__classe_id": classe_id,
+                "student_id__in": [item['student'] for item in data] if is_archived else None,
                 "date__range": (start_date, end_date),
             }
+            if not is_archived:
+                abs_filter.pop("student_id__in")
+                abs_filter["student__classe_id"] = classe_id
             if student_id:
                 abs_filter["student_id"] = student_id
 
@@ -2611,16 +2697,18 @@ class EvaluationResultViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='bulk-archive')
     def bulk_archive(self, request):
-        from django.db.models import Q
         classe_id = request.data.get('classe')
         period_id = request.data.get('period')
+        classe = Classe.objects.filter(pk=classe_id).first()
+        # freeze the class + branch of every result being archived
         updated = EvaluationResult.objects.filter(
             student__classe_id=classe_id, period_id=period_id, is_archived=False,
         ).filter(
             Q(evaluation__isnull=False) & ~Q(evaluation='') |
             Q(elhasila__isnull=False) & ~Q(elhasila='') |
             Q(progress__isnull=False) & ~Q(progress='')
-        ).update(is_archived=True)
+        ).update(is_archived=True, classe_id=classe_id,
+                 branche_id=classe.branche_id if classe else None)
         return Response({'archived': updated})
 
     @action(detail=False, methods=['post'], url_path='bulk-unarchive')
@@ -2628,7 +2716,7 @@ class EvaluationResultViewSet(viewsets.ModelViewSet):
         classe_id = request.data.get('classe')
         period_id = request.data.get('period')
         updated = EvaluationResult.objects.filter(
-            student__classe_id=classe_id, period_id=period_id, is_archived=True,
+            self._archived_in_class_q(classe_id), period_id=period_id, is_archived=True,
         ).update(is_archived=False)
         return Response({'unarchived': updated})
 
@@ -2639,8 +2727,16 @@ class EvaluationResultViewSet(viewsets.ModelViewSet):
         updated = 0
         saved_reports = []
 
+        # archived results are frozen: never overwritten (e.g. from a student's new class)
+        frozen = set(EvaluationResult.objects.filter(
+            is_archived=True,
+            student_id__in=[d.get('student') for d in reports],
+        ).values_list('student_id', 'period_id'))
+
         with transaction.atomic():
             for data in reports:
+                if (int(data['student']), int(data['period'])) in frozen:
+                    continue
                 try:
                     result = float(data.get('evaluation') or 0) \
                            + float(data.get('elhasila')  or 0) \
@@ -2723,16 +2819,12 @@ class QuarterlyReportViewSet(viewsets.ModelViewSet):
 
         months = QUARTER_MONTHS.get(quarter, [])
 
-        # =========================
-        # STUDENTS
-        # =========================
-        if student_id:
-            students = Etudiant.objects.filter(id=student_id)
-        else:
-            students = Etudiant.objects.filter(classe_id=classe_id)
+        archived_qs = QuarterlyReport.objects.filter(
+            archived_in_class_q(classe_id), quarter=quarter, year=year, is_archived=True)
+        is_archived = archived_qs.exists() if not student_id else False
 
         # =========================
-        # QUARTERLY REPORTS
+        # STUDENTS + QUARTERLY REPORTS
         # =========================
         quarterly_reports = QuarterlyReport.objects.filter(
             quarter=quarter,
@@ -2740,9 +2832,18 @@ class QuarterlyReportViewSet(viewsets.ModelViewSet):
         )
 
         if student_id:
+            students = Etudiant.objects.filter(id=student_id)
             quarterly_reports = quarterly_reports.filter(student_id=student_id)
+        elif is_archived:
+            # frozen list: students archived in this class, even if moved since
+            quarterly_reports = archived_qs
+            students = Etudiant.objects.filter(id__in=archived_qs.values('student_id'))
         else:
-            quarterly_reports = quarterly_reports.filter(student__classe_id=classe_id)
+            # live list; quarters archived in another class stay in that class's archive
+            students = Etudiant.objects.filter(classe_id=classe_id)
+            quarterly_reports = quarterly_reports.filter(
+                student__classe_id=classe_id).exclude(is_archived=True)
+        students = students.select_related('classe', 'branche')
 
         quarter_map = {q.student_id: q for q in quarterly_reports}
 
@@ -2852,24 +2953,14 @@ class QuarterlyReportViewSet(viewsets.ModelViewSet):
                 "extra": q_report.extra or "" if q_report else "",
                 "remarks": q_report.remarks or "" if q_report else ""
             })
+            if is_archived:
+                mark_moved(data[-1], student, classe_id)
 
         # =========================
         # RESPONSE
         # =========================
-        is_archived = QuarterlyReport.objects.filter(
-            student__classe_id=classe_id, quarter=quarter, year=year, is_archived=True
-        ).exists() if not student_id else False
-
         if student_id:
             return Response(data[0] if data else {})
-
-        if is_archived:
-            archived_ids = set(
-                QuarterlyReport.objects.filter(
-                    student__classe_id=classe_id, quarter=quarter, year=year, is_archived=True
-                ).values_list('student_id', flat=True)
-            )
-            data = [d for d in data if d['student'] in archived_ids]
 
         return Response({'reports': data, 'is_archived': is_archived})
 
@@ -2885,7 +2976,7 @@ class QuarterlyReportViewSet(viewsets.ModelViewSet):
             Q(total_ahzab__gt=0) |
             Q(extra__isnull=False) & ~Q(extra='') |
             Q(remarks__isnull=False) & ~Q(remarks='')
-        ).update(is_archived=True)
+        ).update(is_archived=True, **archive_snapshot(classe_id))
         return Response({'archived': updated})
 
     @action(detail=False, methods=['post'], url_path='bulk-unarchive')
@@ -2894,7 +2985,7 @@ class QuarterlyReportViewSet(viewsets.ModelViewSet):
         quarter = request.data.get('quarter')
         year = request.data.get('year')
         updated = QuarterlyReport.objects.filter(
-            student__classe_id=classe_id, quarter=quarter, year=year, is_archived=True,
+            archived_in_class_q(classe_id), quarter=quarter, year=year, is_archived=True,
         ).update(is_archived=False)
         return Response({'unarchived': updated})
 
@@ -2912,9 +3003,17 @@ class QuarterlyReportViewSet(viewsets.ModelViewSet):
             except:
                 return 0
 
+        # archived quarters are frozen: never overwritten (e.g. from a student's new class)
+        frozen = set(QuarterlyReport.objects.filter(
+            is_archived=True,
+            student_id__in=[d.get('student') for d in reports],
+        ).values_list('student_id', 'quarter', 'year'))
+
         with transaction.atomic():
             for data in reports:
                 try:
+                    if (int(data['student']), data['quarter'], str(data['year'])) in frozen:
+                        continue
                     obj, is_created = QuarterlyReport.objects.update_or_create(
                         student_id=data['student'],
                         quarter=data['quarter'],
@@ -3053,7 +3152,13 @@ class BankTransferView(APIView):
         serializer.is_valid(raise_exception=True)
 
         data = serializer.validated_data
-        source = BankAccount.objects.get(id=data["source_bank_id"])
+        from_account = data.get("source_type") == "account"
+        if from_account:
+            source = Account.objects.get(id=data["source_account_id"])
+            src_label = f"الحساب {source.name} ({source.number or '—'})"
+        else:
+            source = BankAccount.objects.get(id=data["source_bank_id"])
+            src_label = f"حساب {source.bank_name} ({source.account_number})"
         to_account = data.get("destination_type") == "account"
         if to_account:
             destination = Account.objects.get(id=data["destination_account_id"])
@@ -3065,7 +3170,7 @@ class BankTransferView(APIView):
         desc_extra = data.get("description", "")
 
         description = (
-            f"نقل الأموال من حساب {source.bank_name} ({source.account_number}) "
+            f"نقل الأموال من {src_label} "
             f"إلى {dest_label}"
         )
         if desc_extra:
@@ -3076,9 +3181,9 @@ class BankTransferView(APIView):
 
         with db_transaction.atomic():
 
-            # 🔻 Transaction débit (source)
+            # 🔻 Transaction débit (source): a bank, or an account (no bank: not cash)
             Transaction.objects.create(
-                bank=source,
+                **({"account": source} if from_account else {"bank": source}),
                 paid_amount=amount,
                 type="minus",
                 description=description,
@@ -3103,6 +3208,7 @@ class BankTransferView(APIView):
             "amount": amount,
             "from": source.id,
             "to": destination.id,
+            "source_type": "account" if from_account else "bank",
             "destination_type": "account" if to_account else "bank",
         })
 
@@ -3858,16 +3964,18 @@ class EvaluationMonthResultViewSet(viewsets.ModelViewSet):
         classe_id = request.query_params.get('classe')
         period_id = request.query_params.get('period')
 
-        is_archived = EvaluationMonthResult.objects.filter(
-            student__classe_id=classe_id, period_id=period_id, is_archived=True
-        ).exists()
-
-        qs = EvaluationMonthResult.objects.filter(
-            student__classe_id=classe_id, period_id=period_id
-        ).select_related('student')
+        archived_qs = EvaluationMonthResult.objects.filter(
+            archived_in_class_q(classe_id), period_id=period_id, is_archived=True)
+        is_archived = archived_qs.exists()
 
         if is_archived:
-            qs = qs.filter(is_archived=True)
+            # frozen list: students archived in this class, even if moved since
+            qs = archived_qs
+        else:
+            # live list; periods archived in another class stay in that class's archive
+            qs = EvaluationMonthResult.objects.filter(
+                student__classe_id=classe_id, period_id=period_id).exclude(is_archived=True)
+        qs = qs.select_related('student', 'student__classe', 'student__branche')
 
         data = []
         for r in qs:
@@ -3884,6 +3992,8 @@ class EvaluationMonthResultViewSet(viewsets.ModelViewSet):
                 'notes': r.notes,
                 'is_archived': r.is_archived,
             })
+            if is_archived:
+                mark_moved(data[-1], r.student, classe_id)
         return Response({'reports': data, 'is_archived': is_archived})
 
     @action(detail=False, methods=['post'], url_path='bulk-archive')
@@ -3894,7 +4004,7 @@ class EvaluationMonthResultViewSet(viewsets.ModelViewSet):
             student__classe_id=classe_id, period_id=period_id, is_archived=False,
         ).exclude(
             louh='', ahzab='', adaa='', taqdir='',
-        ).update(is_archived=True)
+        ).update(is_archived=True, **archive_snapshot(classe_id))
         return Response({'archived': updated})
 
     @action(detail=False, methods=['post'], url_path='bulk-unarchive')
@@ -3902,7 +4012,7 @@ class EvaluationMonthResultViewSet(viewsets.ModelViewSet):
         classe_id = request.data.get('classe')
         period_id = request.data.get('period')
         updated = EvaluationMonthResult.objects.filter(
-            student__classe_id=classe_id, period_id=period_id, is_archived=True,
+            archived_in_class_q(classe_id), period_id=period_id, is_archived=True,
         ).update(is_archived=False)
         return Response({'unarchived': updated})
 
@@ -3911,7 +4021,14 @@ class EvaluationMonthResultViewSet(viewsets.ModelViewSet):
         reports = request.data if isinstance(request.data, list) else request.data.get('results', [])
         created = 0
         updated = 0
+        # archived results are frozen: never overwritten (e.g. from a student's new class)
+        frozen = set(EvaluationMonthResult.objects.filter(
+            is_archived=True,
+            student_id__in=[d.get('student') for d in reports],
+        ).values_list('student_id', 'period_id'))
         for data in reports:
+            if (int(data['student']), int(data['period'])) in frozen:
+                continue
             obj, is_created = EvaluationMonthResult.objects.update_or_create(
                 student_id=data['student'],
                 period_id=data['period'],
@@ -4004,6 +4121,18 @@ def daily_absence_list(request):
 
     serializer = DailyAbsenceSerializer(queryset, many=True)
     return Response(serializer.data)
+
+
+def _same_month_proportion(reg_day, suspend_day, days_in_month):
+    """
+    Registration and suspension (or cut-off date) in the same month.
+    Cut-off on the last day of the month = the whole registration month, charged with
+    the usual inscription rule (day 1-5 -> full month). Before that: the days between,
+    as before (unchanged for real mid-month suspensions).
+    """
+    if suspend_day >= days_in_month:
+        return _inscription_month_proportion(reg_day, days_in_month)
+    return Decimal(max(suspend_day - reg_day, 0)) / Decimal(days_in_month)
 
 
 def _inscription_month_proportion(reg_day, days_in_month):
@@ -4176,8 +4305,7 @@ def student_payments(request):
             days_in_month = monthrange(calendar_year, month)[1]
             if calendar_year == registration_year and month == registration_date.month:
                 # Inscription and suspension in the same month
-                days_to_pay = suspend_date.day - registration_date.day
-                proportion = Decimal(days_to_pay) / Decimal(days_in_month)
+                proportion = _same_month_proportion(registration_date.day, suspend_date.day, days_in_month)
             else:
                 proportion = Decimal(suspend_date.day) / Decimal(days_in_month)
             due_amount = (full_month_fee * proportion).quantize(Decimal("0.01"))
@@ -4554,8 +4682,7 @@ def unpaid_months_until_suspend(request):
                     due_amount = paid_amount = remaining_amount = Decimal("0.00")
                 elif is_registration_month and is_suspend_month:
                     # Inscription and suspension in the same month → pay only the days between
-                    days_to_pay = suspend_date.day - registration_date.day
-                    proportion = Decimal(days_to_pay) / Decimal(days_in_month)
+                    proportion = _same_month_proportion(registration_date.day, suspend_date.day, days_in_month)
                     due_amount = (full_month_fee * proportion).quantize(Decimal("0.01"))
                     if payment:
                         paid_amount      = Decimal(payment['paid_amount'])
@@ -5583,8 +5710,7 @@ def unpaid_suspended(request):
 
             # Same proration logic as unpaid_months_until_suspend
             if is_registration_month and is_suspend_month:
-                days_to_pay = suspend_date.day - registration_date.day
-                proportion  = Decimal(days_to_pay) / Decimal(days_in_month)
+                proportion  = _same_month_proportion(registration_date.day, suspend_date.day, days_in_month)
                 due_amount  = (full_month_fee * proportion).quantize(Decimal("0.01"))
             elif is_registration_month:
                 proportion = _inscription_month_proportion(registration_date.day, days_in_month)
@@ -6277,18 +6403,18 @@ class TehejiReportViewSet(viewsets.ModelViewSet):
         month = request.query_params.get('month')
         year = request.query_params.get('year')
 
-        is_archived = TehejiReport.objects.filter(
-            student__classe_id=classe_id, month=month, year=year, is_archived=True
-        ).exists()
-
-        qs = TehejiReport.objects.filter(
-            student__classe_id=classe_id,
-            month=month,
-            year=year
-        ).select_related('student')
+        archived_qs = TehejiReport.objects.filter(
+            archived_in_class_q(classe_id), month=month, year=year, is_archived=True)
+        is_archived = archived_qs.exists()
 
         if is_archived:
-            qs = qs.filter(is_archived=True)
+            # frozen list: students archived in this class, even if moved since
+            qs = archived_qs
+        else:
+            # live list; months archived in another class stay in that class's archive
+            qs = TehejiReport.objects.filter(
+                student__classe_id=classe_id, month=month, year=year).exclude(is_archived=True)
+        qs = qs.select_related('student', 'student__classe', 'student__branche')
 
         data = []
         for r in qs:
@@ -6305,6 +6431,8 @@ class TehejiReportViewSet(viewsets.ModelViewSet):
                 'taqdir': r.taqdir,
                 'notes': r.notes,
             })
+            if is_archived:
+                mark_moved(data[-1], r.student, classe_id)
         return Response({'reports': data, 'is_archived': is_archived})
 
     @action(detail=False, methods=['post'], url_path='bulk-archive')
@@ -6316,7 +6444,7 @@ class TehejiReportViewSet(viewsets.ModelViewSet):
             student__classe_id=classe_id, month=month, year=year, is_archived=False,
         ).exclude(
             louh='', mahfouzat='', ketaba='', taqdir='',
-        ).update(is_archived=True)
+        ).update(is_archived=True, **archive_snapshot(classe_id))
         return Response({'archived': updated})
 
     @action(detail=False, methods=['post'], url_path='bulk-unarchive')
@@ -6325,15 +6453,22 @@ class TehejiReportViewSet(viewsets.ModelViewSet):
         month = request.data.get('month')
         year = request.data.get('year')
         updated = TehejiReport.objects.filter(
-            student__classe_id=classe_id, month=month, year=year, is_archived=True,
+            archived_in_class_q(classe_id), month=month, year=year, is_archived=True,
         ).update(is_archived=False)
         return Response({'unarchived': updated})
 
     @action(detail=False, methods=['post'], url_path='bulk-save')
     def bulk_save(self, request):
         records = request.data
+        # archived months are frozen: never overwritten (e.g. from a student's new class)
+        frozen = set(TehejiReport.objects.filter(
+            is_archived=True,
+            student_id__in=[d.get('student') for d in records],
+        ).values_list('student_id', 'month', 'year'))
         with transaction.atomic():
             for item in records:
+                if (int(item['student']), item['month'], str(item['year'])) in frozen:
+                    continue
                 TehejiReport.objects.update_or_create(
                     student_id=item['student'],
                     month=item['month'],

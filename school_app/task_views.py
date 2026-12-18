@@ -33,6 +33,11 @@ def user_has_permission(user, code):
     ).exists()
 
 
+def suspended_user_q(prefix=''):
+    """Users who are suspended: account switched off, or linked employee «غير نشط»."""
+    return Q(**{f'{prefix}is_active': False}) | Q(**{f'{prefix}employee__is_actif': False})
+
+
 def overdue_q(now=None):
     return Q(status__in=Task.OPEN_STATUSES, due_date__lt=now or timezone.now())
 
@@ -59,6 +64,8 @@ class TaskViewSet(viewsets.ModelViewSet):
     def filter_queryset(self, qs):
         if self.action != 'list':
             return qs
+        # suspended users (teachers and every other role) are hidden from the task board
+        qs = qs.exclude(suspended_user_q('assigned_to__'))
         p = self.request.query_params
         if p.get('assigned_to'):
             qs = qs.filter(assigned_to_id=p['assigned_to'])
@@ -98,6 +105,8 @@ class TaskViewSet(viewsets.ModelViewSet):
                 .filter(Q(role_id__in=role_ids) | Q(extra_roles__id__in=role_ids), is_active=True)
                 .values_list('id', flat=True)
             )
+        # never assign to a suspended user
+        wanted -= set(Utilisateur.objects.filter(id__in=wanted).filter(suspended_user_q()).values_list('id', flat=True))
         if not wanted:
             return Response({'assigned_to': ['لا يوجد مستخدمون نشطون في الأدوار المختارة']}, status=400)
 
@@ -167,9 +176,10 @@ class TaskViewSet(viewsets.ModelViewSet):
         def completion_rate(row):
             return round(row.pop('avg_progress') or 0)
 
-        totals = Task.objects.aggregate(**counts)
+        visible = Task.objects.exclude(suspended_user_q('assigned_to__'))
+        totals = visible.aggregate(**counts)
         totals['completion_rate'] = completion_rate(totals)
-        rows = (Task.objects
+        rows = (visible
                 .values('assigned_to', 'assigned_to__first_name', 'assigned_to__phone')
                 .annotate(**counts)
                 .order_by('-total'))
