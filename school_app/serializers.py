@@ -56,10 +56,53 @@ class ExamSerializer(serializers.ModelSerializer):
         model = Exam
         fields = '__all__'
 
+# Student.days tokens (English codes or Arabic names) -> Python weekday (Mon=0).
+PRESENCE_DAY_TOKENS = {
+    'mon': 0, 'tue': 1, 'wed': 2, 'thu': 3, 'fri': 4, 'sat': 5, 'sun': 6,
+    'الإثنين': 0, 'الاثنين': 0, 'الثلاثاء': 1, 'الأربعاء': 2, 'الاربعاء': 2,
+    'الخميس': 3, 'الجمعة': 4, 'السبت': 5, 'الأحد': 6, 'الاحد': 6,
+}
+
+
+def presence_weekdays(days):
+    """Weekdays a student attends; empty/unknown -> every day."""
+    found = {PRESENCE_DAY_TOKENS[t.strip()] for t in (days or '').split(',')
+             if t.strip() in PRESENCE_DAY_TOKENS}
+    return found or set(range(7))
+
+
+def presence_days_in_month(student, month, academic_year):
+    """Number of the student's presence days in a calendar month of the academic year."""
+    import calendar
+    month = int(month)
+    start_year = academic_year.start_date.year
+    year = start_year if month >= academic_year.start_date.month else start_year + 1
+    wd = presence_weekdays(student.days)
+    n_days = calendar.monthrange(year, month)[1]
+    return sum(1 for d in range(1, n_days + 1)
+               if calendar.weekday(year, month, d) in wd)
+
+
 class AbsElmhdaraSerializer(serializers.ModelSerializer):
     class Meta:
         model = AbsElmhdara
         fields = '__all__'
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        inst = self.instance
+        student = attrs.get('student', getattr(inst, 'student', None))
+        month = attrs.get('month', getattr(inst, 'month', None))
+        year = attrs.get('academic_year', getattr(inst, 'academic_year', None))
+        if student and month and year:
+            total = (attrs.get('num_ab_ac', getattr(inst, 'num_ab_ac', 0)) or 0) + \
+                    (attrs.get('num_ab_no', getattr(inst, 'num_ab_no', 0)) or 0)
+            limit = presence_days_in_month(student, month, year)
+            if total > limit:
+                raise serializers.ValidationError({
+                    'num_ab_no': f'مجموع الغياب ({total}) يتجاوز أيام حضور الطالب في هذا الشهر ({limit})'
+                })
+        return attrs
 
 class NiveauSerializer(serializers.ModelSerializer):
     student_count = serializers.IntegerField(read_only=True)

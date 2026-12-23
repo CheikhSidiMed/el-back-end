@@ -61,6 +61,8 @@ INSTALLED_APPS = [
     'corsheaders',
     'rest_framework',
     'rest_framework_simplejwt',
+    # needed by ROTATE_REFRESH_TOKENS + BLACKLIST_AFTER_ROTATION (else /api/token/refresh/ → 500)
+    'rest_framework_simplejwt.token_blacklist',
 ]
 
 MIDDLEWARE = [

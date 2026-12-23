@@ -1,3 +1,4 @@
+from .activity_report_views import activity_payments_report
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from .views import *
@@ -81,6 +82,7 @@ urlpatterns = [
     path('api/filter/transations-modifier/', filter_transactions_modfier, name='filter-dailly'),
     path('api/preview/filter/', filter_transactions_account, name='filter-dailly'),
     path('api/unpaid-students/', unpaid_students, name='unpaid-students'),
+    path('api/reports/activity-payments/', activity_payments_report, name='activity-payments-report'),
     path('api/unpaid-by-agent/', unpaid_by_agent, name='unpaid-by-agents'),
     path('agent-unpaid-cards/summary/', agent_unpaid_cards_summary, name='agent-unpaid-cards-summary'),
     path('api/unpaid-suspended/', unpaid_suspended, name='unpaid-suspended'),

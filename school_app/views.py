@@ -1212,6 +1212,11 @@ class PaiementViewSet(viewsets.ModelViewSet):
 
                 student = Etudiant.objects.get(pk=student_id)
 
+                # The server splits the amount between the months itself, using each month's
+                # real balance (prorated registration month, discounts, earlier partial payments),
+                # so a stale client can't record a full fee on a prorated / partly paid month.
+                payments = split_payment_by_month_balance(student, payments)
+
                 # 🔹 Totaux
                 total_due = sum(Decimal(str(p["due_amount"])) for p in payments)
                 total_paid_months = sum(Decimal(str(p["paid_amount"])) for p in payments)
@@ -4171,6 +4176,43 @@ def student_payments(request):
     except:
         return Response({"error": "Invalid student or academic year"}, status=400)
 
+    return Response(compute_student_months(student, academic_year, full_month_fee))
+
+
+def split_payment_by_month_balance(student, payments):
+    """Re-split the total paid between the given months (in the order sent), each month
+    receiving at most its current balance. Returns new payment dicts."""
+    if not payments:
+        return payments
+    balances = {}
+    for year_id in {p.get("academic_year") for p in payments}:
+        ay = AcademicYear.objects.filter(pk=year_id).first()
+        if not ay:
+            continue
+        for row in compute_student_months(student, ay, student.remaining):
+            balances[(year_id, row["month"])] = Decimal(str(row["remaining_amount"]))
+
+    left = sum(Decimal(str(p.get("paid_amount") or 0)) for p in payments)
+    out = []
+    for p in payments:
+        key = (p.get("academic_year"), p.get("month"))
+        due = balances.get(key, Decimal(str(p.get("due_amount") or 0)))
+        paid = min(due, left) if left > 0 else Decimal("0")
+        left -= paid
+        out.append({**p, "due_amount": due, "paid_amount": paid, "remaining_amount": due - paid})
+    # anything paid beyond the balances stays on the last month (never lose money)
+    if left > 0 and out:
+        out[-1]["paid_amount"] += left
+        out[-1]["remaining_amount"] = max(Decimal("0"), out[-1]["due_amount"] - out[-1]["paid_amount"])
+    return out
+
+
+def compute_student_months(student, academic_year, full_month_fee):
+    """Per-month due / paid / remaining of a student for an academic year
+    (prorated registration month, suspension month, stored payments).
+    Used by the payment page and to split a payment between months server-side."""
+    full_month_fee = Decimal(str(full_month_fee or 0))
+
     # Paiements existants
     payments = Paiement.objects.filter(
         etudiant=student,
@@ -4327,7 +4369,7 @@ def student_payments(request):
             "remaining_amount": float(remaining_amount)
         })
 
-    return Response(result)
+    return result
 
 
 @api_view(['GET'])

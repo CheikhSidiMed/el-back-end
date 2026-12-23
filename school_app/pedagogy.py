@@ -391,6 +391,21 @@ class Context:
             else:
                 self.quality['reports_future_ignored'] += 1
 
+        # same cells as #/h_month (views.MonthlyReportViewSet.bulk_get): «المستوى السابق» is the
+        # previous month's «المستوى الحالي», and an empty «الأحزاب» / «الأثمان» takes the previous
+        # month's value — so a report saved without new totals counts as 0 progress, as on h_month
+        for months in by_student.values():
+            for (y, m) in sorted(months):
+                it = months[(y, m)]
+                prev = months.get((y, m - 1) if m > 1 else (y - 1, 12))
+                it['prev_level'] = prev['level'] if prev else ''
+                if prev and (it['ahzab_empty'] or it['thmn_empty']):
+                    a = prev['ahzab_raw'] if it['ahzab_empty'] else it['ahzab_raw']
+                    t = prev['thmn_raw'] if it['thmn_empty'] else it['thmn_raw']
+                    if a is not None or t is not None:
+                        it['total'] = min(QURAN_THMN, (a or 0) * 8 + (t or 0))
+                        self.quality['totals_from_previous_month'] += 1
+
         # level distances needed (hint = 480 − best total before the month), resolved in one go
         pairs = set()
         for months in by_student.values():
@@ -409,8 +424,14 @@ class Context:
             best, last_daily, rows = None, None, {}
             for key in sorted(months):
                 it = months[key]
+                prev = months.get((key[0], key[1] - 1) if key[1] > 1 else (key[0] - 1, 12))
                 if it['tehji']:
                     it['daily'] = None                     # reading programme: no Quran plan
+                elif it['daily'] is None and not it['daily_text'] and prev and prev['daily_text']:
+                    # h_month copies the previous month's «مقدار الحفظ» text into an empty cell
+                    # and reads that text — even when it is unreadable (→ no expectation)
+                    it['daily'] = prev['daily_raw']
+                    it['daily_inherited'] = it['daily'] is not None
                 elif it['daily'] is None and last_daily is not None:
                     it['daily'] = last_daily               # same fallback as h_month (bulk_get)
                     it['daily_inherited'] = True
@@ -477,7 +498,9 @@ class Context:
         if f['unreadable_daily']:
             self.quality['unreadable_daily_amount'] += 1
         total = None
-        if f['ahzab'] is not None or f['thmn'] is not None:
+        # an unreadable «الأحزاب» / «الأثمان» → no total (as h_month: no «التقدم %» from the totals)
+        if (f['ahzab'] is not None or f['thmn'] is not None) \
+                and not f['unreadable_ahzab'] and not f['unreadable_thmn']:
             total = min(QURAN_THMN, (f['ahzab'] or 0) * 8 + (f['thmn'] or 0))
         return {
             'total': total, 'daily': f['daily'],
@@ -486,6 +509,9 @@ class Context:
             'level': (r['current_level'] or '').strip(), 'remarks': (r['remarks'] or '').strip(),
             'prev_level': (r['previous_level'] or '').strip(),
             'tehji': f['tehji'],
+            # raw cells, for the h_month inheritance in _load_reports
+            'ahzab_raw': f['ahzab'], 'thmn_raw': f['thmn'], 'daily_raw': f['daily'],
+            'ahzab_empty': not (r['ahzab'] or '').strip(), 'thmn_empty': not (r['thmn'] or '').strip(),
         }
 
     def _load_absences(self, ids):
@@ -581,7 +607,8 @@ def student_month(ctx, s, first, last):
     rep = ctx.reports.get(sid, {}).get((first.year, first.month))
     gain = rep['gain'] if rep else None
     expected = None
-    if rep and rep.get('daily') is not None and gain is not None:
+    # no study day left (whole month interrupted): no expectation, as h_month shows «منقطع»
+    if rep and rep.get('daily') is not None and gain is not None and open_days:
         expected = rep['daily'] * open_days
 
     current = ctx.interrupted_on(sid, b) if b >= a else None

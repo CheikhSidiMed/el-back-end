@@ -17,9 +17,9 @@ All endpoints take the same filters:
   GET/PUT /api/dashboard/settings/     thresholds (PUT: admin_g only)
   GET  /api/dashboard/export/          XLSX report of the current filters
 
-Visibility (checked here, not only in the UI):
-  admin_g, admin, dg_lessen → everything · admin_m → their branches · teacher → their class ·
-  other roles → their branches, else their class, else nothing.
+Visibility (checked here, not only in the UI) — same branches as GET /api/branches/ (#/m_week):
+  admin_g → everything · teacher → their class · other roles → their assigned branches,
+  else their class, else nothing.
 """
 import re
 from calendar import monthrange
@@ -37,7 +37,7 @@ from .models import (AcademicYear, Branche, Classe, DashboardSettings, Employee,
 from .pedagogy import (LEVEL_SLACK, MONTHS_AR, QURAN_THMN, STATUS_LABELS, Context, _norm, finish_estimate,
                        month_iter, parse_daily_amount, student_month, student_summary)
 
-FULL_ACCESS = {'admin_g', 'admin', 'dg_lessen'}
+FULL_ACCESS = {'admin_g'}  # like BrancheViewSet: only admin_g sees every branch
 MONTH_NAMES = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر',
                'أكتوبر', 'نوفمبر', 'ديسمبر']
 ALERT_LABELS = {
@@ -56,9 +56,15 @@ def scoped_students(user):
         return qs
     if role == 'teacher':
         return qs.filter(classe_id=user.classe_id) if user.classe_id else qs.none()
-    if role == 'admin_m' or user.branches.exists():
+    if user.branches.exists():
         return qs.filter(branche__in=user.branches.all())
     return qs.filter(classe_id=user.classe_id) if user.classe_id else qs.none()
+
+
+def active_students(user):
+    """Dashboard population: active students only (inscrit + is_inscrire); suspended,
+    waiting or unregistered students are not shown."""
+    return scoped_students(user).filter(etat='inscrit', is_inscrire=1)
 
 
 class FilterError(Exception):
@@ -78,7 +84,7 @@ def parse_filters(request):
     if (end - start).days > 366 * 5:
         raise FilterError('الفترة طويلة جداً (5 سنوات كحد أقصى)')
 
-    qs = scoped_students(request.user).select_related('branche', 'classe')
+    qs = active_students(request.user).select_related('branche', 'classe')
     applied = {}
     for key, field in (('branche', 'branche_id'), ('classe', 'classe_id')):
         if g.get(key):
@@ -375,7 +381,7 @@ def dashboard_alerts(request):
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def dashboard_student(request, student_id):
-    s = scoped_students(request.user).select_related('branche', 'classe').filter(id=student_id).first()
+    s = active_students(request.user).select_related('branche', 'classe').filter(id=student_id).first()
     if not s:
         return Response({'error': 'الطالب غير موجود أو خارج صلاحياتك'}, status=404)
     try:
@@ -385,8 +391,11 @@ def dashboard_student(request, student_id):
         return _error('تاريخ غير صالح')
     ctx = Context([s], start or end, end)
     reg = ctx.registered(s) or date.today()
-    if start is None:                     # default: the whole journey since registration
-        ctx.start = start = reg.replace(day=1)
+    default_start = start is None
+    if default_start:
+        # default: the whole journey, from أكتوبر (first month of the academic year) of the
+        # registration year — months before the registration date are shown empty
+        ctx.start = start = date(reg.year if reg.month >= 10 else reg.year - 1, 10, 1)
     sm = student_summary(ctx, s)
     today = date.today()
     periods = ctx.periods.get(s.id, [])
@@ -410,7 +419,7 @@ def dashboard_student(request, student_id):
         'gain_source': r['gain_source'], 'tehji': r['tehji'],
         'sessions': r['sessions'], 'absences': r['absences'], 'justified': r['justified'],
         'interrupted_days': r['interrupted_days'], 'has_report': r['has_report'],
-    } for r in sm['rows'] if r['registered']]
+    } for r in sm['rows'] if r['registered'] or default_start]
 
     est = finish_estimate(ctx, s)
     return Response({
@@ -418,7 +427,8 @@ def dashboard_student(request, student_id):
             'id': s.id, 'name': (s.student_name or '').strip(), 'nni': s.nni,
             'branche': s.branche.nom if s.branche else None, 'classe': s.classe.nom if s.classe else None,
             'teacher': '، '.join(t['name'] for t in ctx.teachers_of(s)) or None,
-            'registration_date': reg, 'seniority_days': (today - reg).days, 'etat': s.etat,
+            'registration_date': reg, 'date_count': s.date_count,
+            'seniority_days': (today - reg).days, 'etat': s.etat,
             'status': sm['status'], 'status_label': STATUS_LABELS[sm['status']],
         },
         'programme': {

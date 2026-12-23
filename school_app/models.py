@@ -278,6 +278,7 @@ class Etudiant(models.Model):
     agent = models.ForeignKey('Agent', null=True, blank=True, on_delete=models.SET_NULL)
 
     phone = models.CharField(max_length=20, null=True, blank=True)
+    phone_2 = models.CharField(max_length=20, null=True, blank=True)  # الهاتف الإحتياطي
     level = models.ForeignKey('Niveau', null=True, blank=True, on_delete=models.SET_NULL)
 
     rewaya = models.CharField(max_length=50, null=True, blank=True)
