@@ -318,6 +318,10 @@ class ClasseViewSet(viewsets.ModelViewSet):
         else:
             queryset = Classe.objects.none()
 
+        from django.db.models import Prefetch
+        queryset = queryset.select_related('branche').prefetch_related(
+            Prefetch('employees', queryset=Employee.objects.select_related('branche', 'job')))
+
         # ADD COUNTS
         queryset = queryset.annotate(
             total_inscrit=Count('etudiants', filter=Q(etudiants__etat='inscrit')),
@@ -356,7 +360,7 @@ class NiveauViewSet(viewsets.ModelViewSet):
     serializer_class = NiveauSerializer
 
 class AgentViewSet(viewsets.ModelViewSet):
-    queryset = Agent.objects.all()
+    queryset = Agent.objects.select_related('user_account')
     serializer_class = AgentSerializer
 
     def destroy(self, request, *args, **kwargs):
@@ -496,6 +500,24 @@ def _phone_search_variants(term: str):
     return variants
 
 
+def with_etudiant_relations(qs, prefix=''):
+    """Load everything EtudiantSerializer shows in a few queries instead of ~10 per student."""
+    from django.db.models import OuterRef, Prefetch, Subquery
+    p = prefix
+    qs = qs.select_related(
+        f'{p}level', f'{p}classe', f'{p}classe__branche', f'{p}branche',
+        f'{p}agent', f'{p}agent__user_account',
+    ).prefetch_related(
+        Prefetch(f'{p}classe__employees', queryset=Employee.objects.select_related('branche', 'job')),
+    )
+    last = (MonthlyReport.objects
+            .filter(student=OuterRef(f'{p}pk' if not p else f'{p}id'), ahzab__isnull=False)
+            .exclude(ahzab='').order_by('-created_at').values('ahzab')[:1])
+    if not p:
+        qs = qs.annotate(_last_ahzab=Subquery(last))
+    return qs
+
+
 class EtudiantViewSet(viewsets.ModelViewSet):
     queryset = Etudiant.objects.all()
     serializer_class = EtudiantSerializer
@@ -507,7 +529,7 @@ class EtudiantViewSet(viewsets.ModelViewSet):
         from django.db.models import Subquery, OuterRef
         from datetime import date as date_type
 
-        queryset = Etudiant.objects.all()
+        queryset = with_etudiant_relations(Etudiant.objects.all())
         inscrire_param = self.request.query_params.get('inscrire', None)
 
         if inscrire_param == 'all':
@@ -841,7 +863,7 @@ class AccountCategoryViewSet(viewsets.ModelViewSet):
         return super().destroy(request, *args, **kwargs)
 
 class InscriptionViewSet(viewsets.ModelViewSet):
-    queryset = Inscription.objects.all()
+    queryset = with_etudiant_relations(Inscription.objects.select_related('activity'), 'student__')
     serializer_class = InscriptionSerializer
     filter_backends = [DjangoFilterBackend]
     filterset_fields = ['activity', 'student']
@@ -1180,7 +1202,8 @@ class TransactionViewSet(viewsets.ModelViewSet):
         })
 
 class PaiementViewSet(viewsets.ModelViewSet):
-    queryset = Paiement.objects.all()
+    queryset = with_etudiant_relations(
+        Paiement.objects.select_related('agent', 'agent__user_account', 'academic_year'), 'etudiant__')
     serializer_class = PaiementSerializer
     permission_classes = [IsAuthenticated] 
     filterset_fields = ['agent', 'etudiant']
@@ -1900,6 +1923,9 @@ class EmployeeViewSet(viewsets.ModelViewSet):
     filterset_fields = ['is_actif', 'job__title']
 
     def get_queryset(self):
+        return self._scoped_queryset().select_related('branche', 'job')
+
+    def _scoped_queryset(self):
         user = self.request.user
 
         # 🟢 Admin général → tous les employés
@@ -3046,7 +3072,8 @@ class QuarterlyReportViewSet(viewsets.ModelViewSet):
         }, status=status.HTTP_200_OK)
 
 class UtilisateurViewSet(viewsets.ModelViewSet):
-    queryset = Utilisateur.objects.all()
+    queryset = (Utilisateur.objects.select_related('role', 'employee')
+                .prefetch_related('branches', 'extra_roles', 'role__permissions', 'extra_roles__permissions'))
     serializer_class = UtilisateurSerializer
     filter_backends = [DjangoFilterBackend]
     filterset_class = UtilisateurFilter

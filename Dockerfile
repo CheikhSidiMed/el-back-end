@@ -19,4 +19,4 @@ COPY . .
 EXPOSE 7070
 
 # 1) migrations  2) fichiers statiques  3) Gunicorn (exec => reçoit les signaux d'arrêt de Docker)
-CMD ["sh", "-c", "python manage.py migrate --noinput && python manage.py collectstatic --noinput && exec gunicorn BackEnd.wsgi:application --bind 0.0.0.0:7070 --workers ${GUNICORN_WORKERS:-3} --timeout 120 --access-logfile - --error-logfile -"]
+CMD ["sh", "-c", "python manage.py migrate --noinput && python manage.py collectstatic --noinput && exec gunicorn BackEnd.wsgi:application --bind 0.0.0.0:7070 --workers ${GUNICORN_WORKERS:-5} --timeout 120 --access-logfile - --error-logfile -"]

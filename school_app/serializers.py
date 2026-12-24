@@ -225,6 +225,9 @@ class EtudiantSerializer(serializers.ModelSerializer):
         fields = '__all__'
     
     def get_last_ahzab(self, obj):
+        # list querysets annotate it (see with_etudiant_relations) → no query per row
+        if hasattr(obj, '_last_ahzab'):
+            return obj._last_ahzab
         # bulk lists (e.g. the daily report) pass {student_id: ahzab} in the context → no query per row
         known = self.context.get('last_ahzab') if hasattr(self, 'context') else None
         if known is not None:
@@ -454,7 +457,15 @@ class JobSerializer(serializers.ModelSerializer):
         ]
 
     def get_permissions(self, obj):
-        job_permissions = obj.permissions.values_list('id', flat=True)
+        # a list of users repeats the same few roles: build each role's tree once per request
+        cache = self.context.setdefault('_job_permissions_cache', {}) if isinstance(self.context, dict) else {}
+        if obj.pk in cache:
+            return cache[obj.pk]
+        cache[obj.pk] = self._build_permissions(obj)
+        return cache[obj.pk]
+
+    def _build_permissions(self, obj):
+        job_permissions = list(obj.permissions.values_list('id', flat=True))
 
         roots = Permission.objects.filter(
             parent__isnull=True,

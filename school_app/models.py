@@ -302,6 +302,7 @@ class Etudiant(models.Model):
 
     class Meta:
         ordering = ['id']
+        indexes = [models.Index(fields=['is_inscrire', 'etat'], name='etudiant_inscrire_etat_idx')]
 
     def __str__(self):
         return self.student_name
@@ -424,6 +425,8 @@ class MonthlyReport(models.Model):
 
     class Meta:
         unique_together = ['student', 'month', 'year']  # to avoid duplicates
+        # last report of a student (last_ahzab, dashboards)
+        indexes = [models.Index(fields=['student', '-created_at'], name='mreport_student_created_idx')]
 
     def __str__(self):
         return f"{self.student.full_name} - {self.month} {self.year}"
@@ -552,6 +555,7 @@ class DailyAbsence(models.Model):
 
     class Meta:
         unique_together = ['student', 'date', 'session']
+        indexes = [models.Index(fields=['date'], name='dailyabsence_date_idx')]
 
     def __str__(self):
         return f"{self.student.full_name} - {self.date} ({self.get_session_display()})"
@@ -767,6 +771,9 @@ class Paiement(models.Model):
     bank = models.ForeignKey(BankAccount, on_delete=models.SET_NULL, null=True, blank=True)
     agent = models.ForeignKey(Agent, on_delete=models.SET_NULL, null=True, blank=True)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['etudiant', 'academic_year', 'month'], name='paiement_stu_year_month_idx')]
 
     def __str__(self):
         return f"{self.etudiant.student_name} - Mois: {self.month} - {self.academic_year.year}"
@@ -1029,6 +1036,7 @@ class Receipt(models.Model):
 
     class Meta:
         ordering = ['-receipt_date', '-receipt_id']
+        indexes = [models.Index(fields=['-receipt_date', '-receipt_id'], name='receipt_date_idx')]
 
     def __str__(self):
         return f"Receipt {self.receipt_id} - {self.total_amount}"
@@ -1088,6 +1096,9 @@ class PaiementTransations(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
     receipt = models.ForeignKey( Receipt, on_delete=models.CASCADE, related_name='receipt_paymentTransations')
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='created at')
+
+    class Meta:
+        indexes = [models.Index(fields=['etudiant', 'academic_year', 'month'], name='ptx_student_year_month_idx')]
 
     def __str__(self):
         return f"{self.etudiant.student_name} - Mois: {self.month} - {self.academic_year.year}"
