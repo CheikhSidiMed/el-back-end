@@ -843,6 +843,8 @@ class Inscription(models.Model):
     montant = models.DecimalField(max_digits=8, decimal_places=2)  # amount paid
     montant_pay = models.DecimalField(max_digits=8, decimal_places=2, default=0)
     date_inscription = models.DateField(default=timezone.now)
+    # Student removed from the activity (فصل) after paying: kept for the money history
+    dismissed_at = models.DateField(null=True, blank=True)
 
     class Meta:
         unique_together = ('student', 'activity')

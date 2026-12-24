@@ -91,13 +91,13 @@ def activity_payments_report(request):
 
     # Payments made against each registration (excluding reversed adjustments)
     pays = {}
-    tx = (Transaction.objects.filter(inscription__in=qs, is_adjustment=False)
+    tx = (Transaction.objects.filter(inscription__in=qs, is_adjustment=False, type='plus')
           .values('inscription_id')
           .annotate(n=Count('id'), last=Max('date')))
     for t in tx:
         pays[t['inscription_id']] = t
     banks = {}
-    for t in (Transaction.objects.filter(inscription__in=qs, is_adjustment=False)
+    for t in (Transaction.objects.filter(inscription__in=qs, is_adjustment=False, type='plus')
               .select_related('bank').order_by('inscription_id', '-date')):
         banks.setdefault(t.inscription_id, t.bank.bank_name if t.bank else None)
 
@@ -120,6 +120,7 @@ def activity_payments_report(request):
             'payments_count': p.get('n', 0),
             'last_payment': p['last'].date() if p.get('last') else None,
             'bank': banks.get(i.id),
+            'dismissed': bool(i.dismissed_at),
         })
 
     status = request.GET.get('status')

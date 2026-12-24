@@ -487,7 +487,45 @@ class AbsenceActivityViewSet(viewsets.ModelViewSet):
     queryset = AbsenceActivity.objects.all()
     serializer_class = AbsenceActivitySerializer
     filter_backends = [DjangoFilterBackend]
-    filterset_fields = ['activity']
+    filterset_fields = ['activity', 'seance_number', 'student']
+
+    @action(detail=False, methods=['post'], url_path='save-seance')
+    def save_seance(self, request):
+        """Set the absent students of one session of an activity.
+        Body: {activity, seance_number, student_ids: [Etudiant ids]}. Students not in the list lose
+        their absence for that session; only students registered in the activity are accepted."""
+        try:
+            activity = Activity.objects.get(pk=int(request.data.get('activity')))
+            seance = int(request.data.get('seance_number'))
+        except (TypeError, ValueError, Activity.DoesNotExist):
+            return Response({'detail': 'النشاط أو رقم الحصة غير صالح.'}, status=400)
+        if seance < 1:
+            return Response({'detail': 'رقم الحصة غير صالح.'}, status=400)
+        try:
+            wanted = {int(i) for i in (request.data.get('student_ids') or [])}
+        except (TypeError, ValueError):
+            return Response({'detail': 'قائمة الطلاب غير صالحة.'}, status=400)
+
+        active = set(Inscription.objects.filter(activity=activity, dismissed_at__isnull=True)
+                     .values_list('student_id', flat=True))
+        registered = wanted & active
+        unknown = wanted - registered
+        if unknown:
+            return Response({'detail': 'بعض الطلاب غير مسجلين في هذا النشاط.', 'students': sorted(unknown)}, status=400)
+
+        with db_transaction.atomic():
+            current = AbsenceActivity.objects.filter(activity=activity, seance_number=seance)
+            # only students still in the activity: a dismissed student's history is kept
+            removed = current.filter(student_id__in=active).exclude(student_id__in=wanted).delete()[0]
+            have = set(current.values_list('student_id', flat=True))
+            AbsenceActivity.objects.bulk_create([
+                AbsenceActivity(activity=activity, student_id=sid, seance_number=seance)
+                for sid in wanted - have])
+        rows = AbsenceActivity.objects.filter(activity=activity, seance_number=seance)
+        return Response({
+            'added': len(wanted - have), 'removed': removed,
+            'absences': AbsenceActivitySerializer(rows, many=True).data,
+        })
 
 def _phone_search_variants(term: str):
     """Return a set of term variants with/without 00222 / 222 prefix."""
@@ -867,6 +905,79 @@ class InscriptionViewSet(viewsets.ModelViewSet):
     serializer_class = InscriptionSerializer
     filter_backends = [DjangoFilterBackend]
     filterset_fields = ['activity', 'student']
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.action == 'list' and self.request.GET.get('include_dismissed') != '1':
+            qs = qs.filter(dismissed_at__isnull=True)
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        # A student dismissed earlier and registered again: reactivate the same row
+        old = Inscription.objects.filter(
+            student_id=request.data.get('student_id'), activity_id=request.data.get('activity_id'),
+            dismissed_at__isnull=False).first()
+        if old:
+            old.dismissed_at = None
+            old.montant = Decimal(str(request.data.get('montant') or old.montant))
+            if request.data.get('date_inscription'):
+                old.date_inscription = request.data['date_inscription']
+            old.save(update_fields=['dismissed_at', 'montant', 'date_inscription'])
+            return Response(self.get_serializer(old).data, status=status.HTTP_201_CREATED)
+        return super().create(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        inscription = self.get_object()
+        if inscription.montant_pay > 0 or inscription.transactions.exists():
+            return Response(
+                {'detail': 'لا يمكن فصل الطالب من هذا النشاط لأنه دفع مبلغا مقابله.'},
+                status=status.HTTP_400_BAD_REQUEST)
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=['post'])
+    def dismiss(self, request, pk=None):
+        """فصل: remove a student from an activity, optionally refunding all or part of what was paid.
+        Unpaid registration -> deleted. Paid -> refund recorded as a 'minus' transaction on the chosen
+        cash box / bank, and the registration is kept as dismissed (due = what is finally kept)."""
+        with db_transaction.atomic():
+            insc = Inscription.objects.select_for_update().select_related('student', 'activity').get(pk=pk)
+            if insc.dismissed_at:
+                return Response({'detail': 'هذا الطالب مفصول من النشاط مسبقا.'}, status=400)
+            paid = insc.montant_pay or Decimal('0')
+            if paid <= 0 and not insc.transactions.exists():
+                insc.delete()
+                return Response({'deleted': True, 'refund': 0})
+
+            try:
+                refund = Decimal(str(request.data.get('refund_amount') or 0)).quantize(Decimal('0.01'))
+            except Exception:
+                return Response({'detail': 'مبلغ الاسترجاع غير صالح.'}, status=400)
+            if refund < 0 or refund > paid:
+                return Response({'detail': f'مبلغ الاسترجاع يجب أن يكون بين 0 و {paid}.'}, status=400)
+
+            receipt_id = None
+            if refund > 0:
+                bank = BankAccount.objects.filter(pk=request.data.get('bank_id')).first()
+                if not bank:
+                    return Response({'detail': 'يرجى اختيار الصندوق أو البنك الذي يخرج منه المبلغ.'}, status=400)
+                if bank.balance < refund:
+                    return Response({'detail': f'رصيد «{bank.bank_name}» ({bank.balance}) لا يكفي لاسترجاع {refund}.'}, status=400)
+                tx = Transaction.objects.create(
+                    student=insc.student, inscription=insc, bank=bank, type='minus',
+                    paid_amount=refund, user=request.user,
+                    description=f'استرجاع رسوم نشاط أو دورة تكوينية {{ {insc.activity.name} }} بعد فصل التلميذ(ة) : {insc.student.student_name}',
+                )  # the post_save signal lowers the bank balance and montant_pay
+                receipt = Receipt.objects.create(
+                    student=insc.student, total_amount=refund, receipt_date=timezone.now().date(),
+                    created_by=request.user, receipt_description=tx.description)
+                ReceiptPayment.objects.create(receipt=receipt, transaction=tx)
+                receipt_id = receipt.pk
+
+            insc.refresh_from_db()
+            insc.montant = insc.montant_pay  # nothing left to pay after dismissal
+            insc.dismissed_at = timezone.now().date()
+            insc.save(update_fields=['montant', 'dismissed_at'])
+            return Response({'deleted': False, 'refund': refund, 'kept': insc.montant_pay, 'receipt_id': receipt_id})
 
 class GarantViewSet(viewsets.ModelViewSet):
     queryset = Garant.objects.all()
@@ -1865,7 +1976,7 @@ class ActivityViewSet(viewsets.ModelViewSet):
         return (
             Activity.objects
             .annotate(
-                students_count=Count("inscription")
+                students_count=Count("inscription", filter=Q(inscription__dismissed_at__isnull=True))
             )
         )
 
